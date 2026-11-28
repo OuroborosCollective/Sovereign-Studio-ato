@@ -1,6 +1,7 @@
 """Repair the existing proxy's Compose routing; never modify OAuth credentials."""
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -140,12 +141,16 @@ def verify_runtime(image_id: str, networks: set[str], protected_admin: dict) -> 
         raise ValueError("PROXY_UPSTREAM_MCP_PROTOCOL_UNVERIFIED")
 
 
-def main() -> None:
+def main(*, preflight: bool = False) -> None:
     if not COMPOSE.exists():
         print(json.dumps({"status": "PROXY_NOT_INSTALLED", "mutationPerformed": False}))
         return
     if os.geteuid() != 0 or COMPOSE.is_symlink() or COMPOSE.parent.is_symlink():
         raise ValueError("PROXY_COMPOSE_AUTHORITY_INVALID")
+    if preflight:
+        public_metadata("/.well-known/oauth-protected-resource")
+        print(json.dumps({"status": "PROXY_PUBLIC_METADATA_PREFLIGHT_VERIFIED", "mutationPerformed": False}))
+        return
     previous = inspect()
     labels = previous["Config"].get("Labels") or {}
     if labels.get("com.docker.compose.project") != PROJECT or labels.get("com.docker.compose.project.config_files") != str(COMPOSE):
@@ -212,10 +217,14 @@ def main() -> None:
 
 if __name__ == "__main__":
     try:
-        main()
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("--preflight", action="store_true")
+        main(preflight=parser.parse_args().preflight)
     except Exception as error:
         reason = str(error).split(":", 1)[0]
+        if isinstance(error, urllib.error.HTTPError):
+            reason = "PUBLIC_OAUTH_METADATA_HTTP_" + str(error.code)
         print(json.dumps({"status": "PROXY_ROUTING_BLOCKED", "errorClass": type(error).__name__,
-                          "reason": reason if re.fullmatch(r"[A-Z_]+", reason) else "UNCLASSIFIED",
+                          "reason": reason if re.fullmatch(r"[A-Z_]+(?:[0-9]{3})?", reason) else "UNCLASSIFIED",
                           "failureSha256": hashlib.sha256(str(error).encode()).hexdigest(), "secretValuesReturned": False}))
         raise SystemExit(1)

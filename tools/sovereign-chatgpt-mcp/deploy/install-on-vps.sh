@@ -84,7 +84,6 @@ ALLOW_FIRST_INSTALL_WITHOUT_PREDECESSOR="${SOVEREIGN_MCP_ALLOW_FIRST_INSTALL_WIT
 INSTALL_STAGE="initializing"
 INSTALL_FAILURE_REASON=""
 INSTALL_COMPLETED=0
-ROLLBACK_ARMED=0
 ROLLBACK_DIR=""
 ROLLBACK_MANIFEST=""
 PREVIOUS_MCP_IMAGE_DIGEST=""
@@ -98,8 +97,6 @@ TOOLCHAIN_HEALTH_READBACK_JSON=false
 TOOLCHAIN_AUTH_CANARY_JSON=false
 TOOLCHAIN_ROLLBACK_CAPABLE_JSON=false
 TOOLCHAIN_INSTALLED_REVISION=""
-TOOLCHAIN_ROLLBACK_ARMED=0
-TOOLCHAIN_ROLLBACK_COMPLETED=0
 
 fail() {
   INSTALL_FAILURE_REASON="$*"
@@ -917,87 +914,18 @@ remove_managed_legacy_directory() {
   fail "legacy managed directory is not empty or not removable after bounded managed-file cleanup: label=$label target=$target"
 }
 
-restore_control_plane_files() {
-  [[ "$ROLLBACK_ARMED" == "1" && -f "$ROLLBACK_MANIFEST" ]] || return 0
-  while IFS=$'\t' read -r target key; do
-    [[ -n "$target" && -n "$key" ]] || continue
-    if [[ "$key" == "__MISSING__" ]]; then
-      rm -f "$target"
-      continue
-    fi
-    mkdir -p "$(dirname "$target")"
-    rm -f "$target"
-    cp -a "$ROLLBACK_DIR/$key" "$target"
-  done < "$ROLLBACK_MANIFEST"
-}
-
-rollback_revision_bound_toolchain() {
-  [[ "$TOOLCHAIN_ROLLBACK_ARMED" == "1" ]] || return 0
-  [[ "$TOOLCHAIN_ROLLBACK_COMPLETED" != "1" ]] || return 0
-  [[ -f "$TOOLCHAIN_ROLLBACK_HELPER" && ! -L "$TOOLCHAIN_ROLLBACK_HELPER" ]] || return 1
-  [[ -f "$TOOLCHAIN_ROLLBACK_MANIFEST" && ! -L "$TOOLCHAIN_ROLLBACK_MANIFEST" ]] || return 1
-  if python3 "$TOOLCHAIN_ROLLBACK_HELPER" rollback \
-    --expected-installed-revision "$EXPECTED_REVISION" >/dev/null; then
-    TOOLCHAIN_ROLLBACK_COMPLETED=1
-    TOOLCHAIN_ROLLBACK_ARMED=0
-    return 0
-  fi
-  return 1
-}
-
-recover_previous_control_plane() {
-  set +e
-  restore_control_plane_files
-  if [[ -f "$ENV_FILE" ]] && valid_mcp_image_digest "$PREVIOUS_MCP_IMAGE_DIGEST"; then
-    ensure_managed_env "$MANAGED_ENV"
-    set_value "$MANAGED_ENV" SOVEREIGN_MCP_IMAGE "$PREVIOUS_MCP_IMAGE_DIGEST"
-    export SOVEREIGN_MCP_IMAGE="$PREVIOUS_MCP_IMAGE_DIGEST"
-  fi
-  systemctl daemon-reload >/dev/null 2>&1
-  systemctl restart sovereign-chatgpt-command-worker.service >/dev/null 2>&1
-  systemctl restart sovereign-chatgpt-broker.service >/dev/null 2>&1
-  wait_for_broker_ready >/dev/null 2>&1 || true
-  if [[ -f "$INSTALL_ROOT/docker-compose.yml" && -f "$ENV_FILE" ]]; then
-    local rollback_gid
-    rollback_gid="$(getent group sovereign-mcp | cut -d: -f3)"
-    if [[ "$rollback_gid" =~ ^[0-9]+$ ]]; then
-      BROKER_GID="$rollback_gid" docker compose \
-        --project-directory "$INSTALL_ROOT" \
-        --file "$INSTALL_ROOT/docker-compose.yml" \
-        up -d --no-build --force-recreate sovereign-chatgpt-mcp >/dev/null 2>&1
-    fi
-  fi
-  if [[ "$TUNNEL_MODE" != "disabled" ]]; then
-    systemctl restart sovereign-openai-tunnel.service >/dev/null 2>&1
-  fi
-  set -e
-}
-
 on_installer_exit() {
   local exit_code="$?"
-  local failed_stage="$INSTALL_STAGE"
-  local failed_reason="$INSTALL_FAILURE_REASON"
-  local toolchain_rollback_state="not-required"
   trap - EXIT
   if [[ "$exit_code" -eq 0 && "$INSTALL_COMPLETED" == "1" ]]; then
-    [[ "$TOOLCHAIN_ROLLBACK_ARMED" != "1" ]] || exit 70
     [[ -z "$ROLLBACK_DIR" ]] || rm -rf "$ROLLBACK_DIR"
     exit 0
   fi
   [[ "$exit_code" -ne 0 ]] || exit_code=1
-  if [[ "$TOOLCHAIN_ROLLBACK_ARMED" == "1" ]]; then
-    if rollback_revision_bound_toolchain; then
-      toolchain_rollback_state="verified"
-    else
-      toolchain_rollback_state="failed"
-      exit_code=70
-    fi
-  fi
-  recover_previous_control_plane
-  printf 'install blocked: stage=%s exit=%s reason=%s rollback_attempted=%s toolchain_rollback=%s\n' \
-    "$failed_stage" "$exit_code" "${failed_reason:-unexpected command failure}" "$ROLLBACK_ARMED" "$toolchain_rollback_state" >&2
-  [[ -z "$ROLLBACK_DIR" ]] || rm -rf "$ROLLBACK_DIR"
-  exit "${exit_code:-1}"
+  printf 'install blocked: stage=%s exit=%s reason=%s rollback_attempted=0 toolchain_rollback=disabled\n' \
+    "$INSTALL_STAGE" "$exit_code" "${INSTALL_FAILURE_REASON:-unexpected command failure}" >&2
+  # A failed install may need manual recovery. Keep the root-only backup.
+  exit "$exit_code"
 }
 trap on_installer_exit EXIT
 
@@ -1168,6 +1096,10 @@ python3 -m py_compile "$SOURCE_DIR/deploy/run-coordinated-release-readback.py" \
 [[ -f "$SOURCE_DIR/deploy/sovereign-release-reconciler.timer" ]] \
   || fail "coordinated release reconciler timer is missing"
 
+INSTALL_STAGE="auth_proxy_public_routing_preflight"
+python3 "$SOURCE_DIR/deploy/repair-auth-proxy-routing.py" --preflight \
+  || fail "public auth proxy prerequisite check failed before MCP installation"
+
 getent group sovereign-mcp >/dev/null 2>&1 || groupadd --system sovereign-mcp
 install -d -m 0750 "$INSTALL_ROOT" "$BIN_DIR" "$BROKER_DIR" "$COMPOSE_TEMPLATE_ROOT" "$PGBACKWEB_TEMPLATE_DIR" "$PATCHMON_TEMPLATE_DIR" "$CODE_SERVER_TEMPLATE_DIR" "$MILVUS_TEMPLATE_DIR" "$FREELLMAPI_TEMPLATE_DIR" "$IT_TOOLS_TEMPLATE_DIR" "$BACKEND_TEMPLATE_DIR" "$INSTALL_ROOT/continuity-data" "$INSTALL_ROOT/tool-routing-state"
 for MANAGED_COMPOSE_ROOT in /opt/sovereign-backend /opt/gpt-tools /opt/code-server-46bq /opt/pgbackweb-wq5r /opt/patchmon-sovereign /opt/milvus-sovereign /opt/sovereign-freellmapi /opt/sovereign-it-tools /opt/sovereign-bytebase /opt/sovereign-metamcp; do
@@ -1252,7 +1184,6 @@ PREVIOUS_MCP_IMAGE_DIGEST="$(read_mcp_value SOVEREIGN_MCP_IMAGE 2>/dev/null || t
 if ! valid_mcp_image_digest "$PREVIOUS_MCP_IMAGE_DIGEST"; then
   PREVIOUS_MCP_IMAGE_DIGEST="$(resolve_running_mcp_image_digest || true)"
 fi
-ROLLBACK_ARMED=1
 
 INSTALL_STAGE="prepare_control_plane_directory_ownership"
 set_managed_control_plane_directory_ownership "$BROKER_DIR" "broker"
@@ -3652,7 +3583,6 @@ if [[ "$DEPLOYMENT_SOURCE_SCOPE" == "full-repository" ]]; then
     fi
     fail "revision-bound toolchain installer failed: output_sha256=$TOOLCHAIN_FAILURE_SHA256"
   fi
-  TOOLCHAIN_ROLLBACK_ARMED=1
   [[ -f "$TOOLCHAIN_ROLLBACK_HELPER" && ! -L "$TOOLCHAIN_ROLLBACK_HELPER" ]] \
     || fail "nested toolchain rollback helper is unavailable after installer success"
   [[ -f "$TOOLCHAIN_ROLLBACK_MANIFEST" && ! -L "$TOOLCHAIN_ROLLBACK_MANIFEST" ]] \
@@ -3706,11 +3636,10 @@ else
     || fail "first-install state conflicts with predecessor registry evidence"
 fi
 INSTALL_STAGE="verify_auth_proxy_public_routing"
-python3 "$SOURCE_DIR/deploy/repair-auth-proxy-routing.py"
-TOOLCHAIN_ROLLBACK_ARMED=0
+python3 "$SOURCE_DIR/deploy/repair-auth-proxy-routing.py" \
+  || fail "public auth proxy verification failed after MCP installation"
 INSTALL_STAGE="completed"
 INSTALL_COMPLETED=1
-ROLLBACK_ARMED=0
 PREVIOUS_TOOL_SURFACE_COMPARED_JSON=false
 [[ "$PREVIOUS_MCP_TOOL_SURFACE_CAPTURED" != "1" ]] || PREVIOUS_TOOL_SURFACE_COMPARED_JSON=true
 PREDECESSOR_CONTAINER_PRESENT_JSON=false

@@ -777,11 +777,11 @@ def test_private_mcp_self_update_is_installed_and_bound_to_exact_revision() -> N
     assert 'SOVEREIGN_MCP_TUNNEL_MODE="$SELF_UPDATE_TUNNEL_MODE"' in updater
     assert 'SOVEREIGN_MCP_REQUIRE_TUNNEL=1' not in updater
     assert 'bash "$INSTALLER"' in updater
-    assert 'recover_control_plane()' in updater
+    assert 'recover_control_plane()' not in updater
     assert 'broker_rpc_ready()' in updater
     assert 'wait_for_broker_ready()' in updater
     assert '"action": "broker_health"' in updater
-    assert 'stage=${CURRENT_STAGE}; self-update command failed; recovery attempted' in updater
+    assert 'write_status FAILED "${EXPECTED_REVISION:-}" "stage=${CURRENT_STAGE}; ${detail}; automatic rollback disabled"' in updater
     for stage in (
         "verify_end_to_end_worker_services",
         "verify_end_to_end_mcp_container",
