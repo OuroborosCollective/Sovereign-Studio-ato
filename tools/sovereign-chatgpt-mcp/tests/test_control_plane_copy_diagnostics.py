@@ -85,9 +85,8 @@ def test_managed_control_plane_copy_is_file_bound_and_fail_closed() -> None:
     assert 'prepare_managed_private_file_mutation "$BROKER_ENV" "broker-environment"' in script
     assert "managed broker environment rewrite failed" in script
     assert 'INSTALL_STAGE="prepare_private_environment_files"' in script
-    assert 'local failed_stage="$INSTALL_STAGE"' in script
-    assert 'local failed_reason="$INSTALL_FAILURE_REASON"' in script
-    assert '"$failed_stage" "$exit_code" "${failed_reason:-unexpected command failure}"' in script
+    assert '"$INSTALL_STAGE" "$exit_code" "${INSTALL_FAILURE_REASON:-unexpected command failure}"' in script
+    assert "rollback_attempted=0 toolchain_rollback=disabled" in script
 
 
 def test_managed_private_env_mutations_preserve_inode_before_attribute_restore() -> None:

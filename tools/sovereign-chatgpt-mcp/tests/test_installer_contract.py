@@ -193,11 +193,11 @@ def test_private_mcp_self_update_is_installed_and_bound_to_exact_revision() -> N
     assert 'SOVEREIGN_MCP_TUNNEL_MODE="$SELF_UPDATE_TUNNEL_MODE"' in updater
     assert 'SOVEREIGN_MCP_REQUIRE_TUNNEL=1' not in updater
     assert 'bash "$INSTALLER"' in updater
-    assert 'recover_control_plane()' in updater
+    assert 'recover_control_plane()' not in updater
     assert 'broker_rpc_ready()' in updater
     assert 'wait_for_broker_ready()' in updater
     assert '"action": "broker_health"' in updater
-    assert 'stage=${CURRENT_STAGE}; self-update command failed; recovery attempted' in updater
+    assert 'write_status FAILED "${EXPECTED_REVISION:-}" "stage=${CURRENT_STAGE}; ${detail}; automatic rollback disabled"' in updater
     assert 'docker exec sovereign-chatgpt-mcp test -S /run/sovereign-chatgpt-broker/operator.sock' in updater
     assert 'status=server.broker.status()' in updater
     assert 'mcp_protocol_health.py --url http://127.0.0.1:8090/mcp' in updater

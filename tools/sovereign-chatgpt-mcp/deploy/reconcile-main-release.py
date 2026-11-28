@@ -28,7 +28,7 @@ DEPLOY_DIAGNOSTIC_RE = re.compile(
 MCP_INSTALL_FAILURE_RE = re.compile(
     r"^install blocked: stage=(?P<stage>[A-Za-z0-9_:-]{1,160}) "
     r"exit=[1-9][0-9]{0,2} reason=(?P<reason>.*) rollback_attempted=(?P<rollback>[01])"
-    r"(?: toolchain_rollback=(?P<toolchain_rollback>not-required|verified|failed))?$"
+    r"(?: toolchain_rollback=(?P<toolchain_rollback>not-required|verified|failed|disabled))?$"
 )
 MCP_NEURO_CANARY_FAILURE_RE = re.compile(
     r"^isolated neuro runtime canary failed: "
@@ -720,6 +720,18 @@ def _mcp_mutation_evidence(
         return "PERFORMED", True
     diagnostic = failure_evidence.get("installerDiagnostic")
     stage = str(diagnostic.get("stage") or "") if isinstance(diagnostic, dict) else ""
+    if stage == "auth_proxy_public_routing_preflight":
+        if (
+            diagnostic.get("rollbackAttempted") is False
+            and previous.get("present") is True
+            and current.get("present") is True
+            and previous.get("containerId")
+            and previous.get("containerId") == current.get("containerId")
+            and previous.get("startedAt")
+            and previous.get("startedAt") == current.get("startedAt")
+        ):
+            return "NOT_PERFORMED", False
+        return "UNKNOWN", None
     if stage and stage not in {"initializing", "preflight", "backup_existing_control_plane"}:
         return "PERFORMED", True
     return "UNKNOWN", None
@@ -1189,6 +1201,17 @@ def reconcile() -> dict[str, Any]:
         }
         if mcp_mutation_performed is not None:
             mcp_failure["mutationPerformed"] = mcp_mutation_performed
+        installer_diagnostic = exc.safe_evidence.get("installerDiagnostic")
+        proxy_preflight_blocked = (
+            isinstance(installer_diagnostic, dict)
+            and installer_diagnostic.get("stage") == "auth_proxy_public_routing_preflight"
+        )
+        if not backend_preserved:
+            next_action = "VERIFY_BACKEND_THEN_RETRY_MCP"
+        elif proxy_preflight_blocked:
+            next_action = "REPAIR_PUBLIC_AUTH_PROXY_THEN_RETRY_MCP"
+        else:
+            next_action = "RETRY_MCP_ONLY"
         failure_receipt: dict[str, Any] = {
             "releaseGate": gate,
             "expectedScope": scope,
@@ -1215,12 +1238,8 @@ def reconcile() -> dict[str, Any]:
                 "rollbackAttempted": False,
             },
             "mutationEvidenceStatus": mutation_status,
-            "retryable": backend_preserved,
-            "nextAction": (
-                "RETRY_MCP_ONLY"
-                if backend_preserved
-                else "VERIFY_BACKEND_THEN_RETRY_MCP"
-            ),
+            "retryable": backend_preserved and not proxy_preflight_blocked,
+            "nextAction": next_action,
         }
         if mutation_performed is not None:
             failure_receipt["mutationPerformed"] = mutation_performed
