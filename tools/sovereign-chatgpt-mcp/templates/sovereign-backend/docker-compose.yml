@@ -39,7 +39,7 @@ services:
       org.opencontainers.image.revision: "${SOVEREIGN_BACKEND_SOURCE_REVISION:?backend revision is required}"
       traefik.enable: "true"
       traefik.docker.network: "${SOVEREIGN_TRAEFIK_DOCKER_NETWORK:-traefik-public}"
-      traefik.http.routers.sovereign-backend.rule: "Host(`sovereign-backend.arelorian.de`)"
+      traefik.http.routers.sovereign-backend.rule: "Host(`sovereign-backend.arelorian.de`) && !PathPrefix(`/api/internal/neuro/`)"
       traefik.http.routers.sovereign-backend.entrypoints: websecure
       traefik.http.routers.sovereign-backend.tls: "true"
       traefik.http.routers.sovereign-backend.tls.certresolver: letsencrypt

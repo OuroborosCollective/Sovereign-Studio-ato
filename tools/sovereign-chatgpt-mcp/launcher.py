@@ -41,7 +41,7 @@ proven_learning_tools.register(server.mcp, server.runtime, server.owner_input)
 toolchain_composition.register(server.mcp)
 continuity.register(server.mcp)
 operating_profile.register(server.mcp)
-neuro_api_advice.register(server.mcp)
+neuro_api_advice.register(server.mcp, server.owner_input)
 # Register Neuro/Teacher tools last so later module composition cannot shrink the canonical Neuro lane.
 neuro_teaching_tools.register(server.mcp, server.runtime)
 OUTPUT_CONTRACT_INSTALLATION = output_contracts.install_output_contracts(server.mcp)
