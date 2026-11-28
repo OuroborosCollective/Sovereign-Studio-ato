@@ -34,7 +34,8 @@ class FakeSession:
         return self.responses.pop(0)
 
 
-def test_create_request_sends_openai_target_and_no_protected_value(monkeypatch) -> None:
+@pytest.mark.parametrize("target_id", ["openai_api_key", "neuro_openai_api_key"])
+def test_create_request_sends_openai_target_and_no_protected_value(monkeypatch, target_id) -> None:
     monkeypatch.setenv("SOVEREIGN_OWNER_REQUEST_KEY", "bridge-key")
     monkeypatch.setenv("SOVEREIGN_BACKEND_INTERNAL_URL", "http://backend:8787")
     monkeypatch.setenv("SOVEREIGN_BACKEND_PUBLIC_URL", "https://sovereign-backend.arelorian.de")
@@ -43,7 +44,7 @@ def test_create_request_sends_openai_target_and_no_protected_value(monkeypatch) 
             "ok": True,
             "request": {
                 "id": "11111111-1111-4111-8111-111111111111",
-                "targetId": "openai_api_key",
+                "targetId": target_id,
                 "status": "pending",
             },
         })
@@ -51,7 +52,7 @@ def test_create_request_sends_openai_target_and_no_protected_value(monkeypatch) 
     client = OwnerInputClient(session=session)
 
     result = client.create_request(
-        target_id="openai_api_key",
+        target_id=target_id,
         title="OpenAI Agents SDK benötigt Zugang",
         reason="Der bestätigte Serverlauf kann ohne OpenAI-Zugang nicht fortgesetzt werden.",
     )
@@ -59,7 +60,7 @@ def test_create_request_sends_openai_target_and_no_protected_value(monkeypatch) 
     call = session.calls[0]
     assert call["url"] == "http://backend:8787/api/internal/owner-input/requests"
     assert call["headers"]["X-Sovereign-Owner-Request-Key"] == "bridge-key"
-    assert call["json"]["targetId"] == "openai_api_key"
+    assert call["json"]["targetId"] == target_id
     assert "protectedValue" not in call["json"]
     assert "secret" not in " ".join(call["json"].keys()).lower()
     assert result["llm_can_receive_protected_value"] is False

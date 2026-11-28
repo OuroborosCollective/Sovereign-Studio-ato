@@ -22,7 +22,7 @@ REQUIRED_TOOLS = frozenset({
     "neuro_event_route_preview", "neuro_runtime_contract_status", "operational_assurance_skill_inventory",
     "patchmon_tool_inventory", "repository_architecture_drift_report", "repository_architecture_snapshot",
     "aurion_account_role_readback", "aurion_account_role_plan", "aurion_account_role_apply",
-    "teaching_lesson_simulate", "teaching_package_assess", "wolfram_source_intelligence", "vps_ssh_workspace",
+    "teaching_lesson_simulate", "teaching_package_assess", "neuro_api_advice", "wolfram_source_intelligence", "vps_ssh_workspace",
 })
 
 

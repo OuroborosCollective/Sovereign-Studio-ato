@@ -44,6 +44,7 @@ OPERATOR_SECRET_MARKERS = (
 ALLOWED_TARGETS = {
     "github_token": "GitHub Zugriffsschlüssel / PAT",
     "openai_api_key": "OpenAI API-Key",
+    "neuro_openai_api_key": "Neuro OpenAI API-Key",
     "openrouter_api_key": "OpenRouter API-Key für bezahlte Modelle",
     "openrouter_free_api_key": "OpenRouter API-Key nur für kostenlose Modelle",
     "openrouter_management_api_key": "OpenRouter Management API Key",
