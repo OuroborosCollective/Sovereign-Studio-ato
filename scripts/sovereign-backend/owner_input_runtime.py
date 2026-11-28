@@ -7,6 +7,7 @@ server destination and never returned, audited or stored in PostgreSQL.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -511,6 +512,17 @@ def register_owner_input_routes(
     get_connection: ConnectionFactory,
     get_current_admin: Callable[[], dict[str, Any] | None],
 ) -> None:
+    @app.route("/api/internal/neuro/advice", methods=["POST"])
+    def neuro_advice():
+        if not _service_authorized():
+            return _no_store(jsonify({"error": "Nicht autorisiert"})), 401
+        if request.content_length is None or request.content_length > 40_000:
+            return _no_store(jsonify({"error": "Invalid content length"})), 413
+        from neuro_advice_runtime import advise
+
+        result = asyncio.run(advise(request.get_json(silent=True), _root() / "neuro_openai_api_key.txt"))
+        return _no_store(jsonify(result))
+
     @app.route("/api/internal/owner-input/requests", methods=["POST"])
     def owner_input_request_create():
         if not _service_authorized():

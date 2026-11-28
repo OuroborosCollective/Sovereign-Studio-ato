@@ -137,6 +137,26 @@ class OwnerInputClient:
             raise RuntimeError("Owner-Freigabe-Backend lieferte keine gültige Antwort")
         return payload
 
+    def neuro_advice(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Send only review data to the protected backend without redirects or retries."""
+        if self.base_url != "http://sovereign-backend:8787":
+            raise RuntimeError("Neuro backend origin is not the internal service")
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+                response = session.post(
+                    self.base_url + "/api/internal/neuro/advice",
+                    headers=self._headers(), json=body, timeout=(3, 20), allow_redirects=False,
+                )
+                if response.status_code != 200:
+                    raise RuntimeError("Neuro backend response unavailable")
+                payload = response.json()
+        except (requests.RequestException, ValueError):
+            raise RuntimeError("Neuro backend response unavailable") from None
+        if not isinstance(payload, dict):
+            raise RuntimeError("Neuro backend response invalid")
+        return payload
+
     def create_request(
         self,
         *,
