@@ -41,6 +41,7 @@ MAX_COMMENT_CHARS = 1000
 DEFAULT_ROOT = Path("/opt/sovereign-owner-managed")
 RETIRED_TARGET_IDS = frozenset({"github_pat"})
 FIXED_ACTION_TARGET_IDS = frozenset({"hf_cag_staging_publish_request"})
+FIXED_CREDENTIAL_TARGET_IDS = frozenset({"neuro_openai_api_key"})
 DIRECT_UPLOAD_TARGET_IDS = frozenset({"github_token"})
 DIRECT_UPLOAD_MAX_TTL_SECONDS = 300
 DIRECT_UPLOAD_TOKEN_RE = re.compile(r"^(?P<expires>[0-9]{10,13})\.(?P<mac>[0-9a-f]{64})$")
@@ -49,6 +50,13 @@ DEFAULT_TARGETS: dict[str, dict[str, Any]] = {
         "label": "GitHub Owner recovery credential",
         "fieldLabel": "GitHub Zugriffsschlüssel / PAT",
         "path": "/opt/sovereign-owner-managed/github_owner_token.txt",
+        "maxBytes": 8192,
+        "kind": "credential",
+    },
+    "neuro_openai_api_key": {
+        "label": "OpenAI-Zugang für den Neuro-Fachberater",
+        "fieldLabel": "Neuro OpenAI API-Key",
+        "path": "/opt/sovereign-owner-managed/neuro_openai_api_key.txt",
         "maxBytes": 8192,
         "kind": "credential",
     },
@@ -161,6 +169,7 @@ def _root() -> Path:
 def _target_map() -> dict[str, dict[str, Any]]:
     targets = {key: dict(value) for key, value in DEFAULT_TARGETS.items()}
     targets["github_token"]["path"] = str(_root() / "github_owner_token.txt")
+    targets["neuro_openai_api_key"]["path"] = str(_root() / "neuro_openai_api_key.txt")
     targets["openrouter_api_key"]["path"] = str(_root() / "openrouter_api_key.txt")
     targets["openrouter_free_api_key"]["path"] = str(
         _root() / "openrouter_free_api_key.txt"
@@ -199,6 +208,8 @@ def _target_map() -> dict[str, dict[str, Any]]:
                 raise RuntimeError("Owner input target configuration restores a retired target")
             if normalized_target_id in FIXED_ACTION_TARGET_IDS:
                 raise RuntimeError("Owner input target configuration overrides a fixed action target")
+            if normalized_target_id in FIXED_CREDENTIAL_TARGET_IDS:
+                raise RuntimeError("Owner input target configuration overrides a fixed credential target")
             if not re.fullmatch(r"[a-z][a-z0-9_]{2,63}", normalized_target_id) or not isinstance(raw, dict):
                 raise RuntimeError("Owner input target configuration is invalid")
             targets[normalized_target_id] = dict(raw)
@@ -514,6 +525,10 @@ def register_owner_input_routes(
         title = str(body.get("title") or "Geschützte Servereingabe erforderlich").strip()[:160]
         reason = str(body.get("reason") or "").strip()[:1000]
         field_label = str(body.get("fieldLabel") or targets[target_id]["fieldLabel"]).strip()[:120]
+        if target_id in FIXED_CREDENTIAL_TARGET_IDS:
+            title = targets[target_id]["label"]
+            field_label = targets[target_id]["fieldLabel"]
+            reason = "Schlüssel für den Neuro-Pilot hinterlegen. Das Speichern löst keinen Modellaufruf aus."
         ttl = max(60, min(int(body.get("expiresInSeconds") or DEFAULT_TTL_SECONDS), MAX_TTL_SECONDS))
         conn = get_connection()
         try:

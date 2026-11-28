@@ -17,6 +17,7 @@ import repository_intelligence_tools
 import skill_supply_chain_tools
 import toolchain_composition
 import tool_success_ranking
+import neuro_api_advice
 import neuro_teaching_tools
 import n8n_workflow_tools
 import server
@@ -40,6 +41,7 @@ proven_learning_tools.register(server.mcp, server.runtime, server.owner_input)
 toolchain_composition.register(server.mcp)
 continuity.register(server.mcp)
 operating_profile.register(server.mcp)
+neuro_api_advice.register(server.mcp)
 # Register Neuro/Teacher tools last so later module composition cannot shrink the canonical Neuro lane.
 neuro_teaching_tools.register(server.mcp, server.runtime)
 OUTPUT_CONTRACT_INSTALLATION = output_contracts.install_output_contracts(server.mcp)

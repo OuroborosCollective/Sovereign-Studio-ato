@@ -11,12 +11,6 @@ import pytest
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_ROOT))
 
-flask_stub = types.ModuleType("flask")
-flask_stub.jsonify = lambda *args, **kwargs: {"args": args, **kwargs}
-flask_stub.make_response = lambda value: value
-flask_stub.request = types.SimpleNamespace(headers={}, remote_addr=None)
-sys.modules.setdefault("flask", flask_stub)
-
 import owner_input_runtime as runtime
 from agent_runtime import cognitive_swarm_agents as swarm_runtime
 
@@ -399,3 +393,107 @@ def test_owner_resolution_conflict_preserves_failed_instead_of_projecting_expire
     }
     assert expired == {"error": "Anfrage ist abgelaufen", "status": "expired"}
     assert failed["status"] != expired["status"]
+
+
+def test_neuro_credential_uses_the_existing_protected_file_store(monkeypatch, tmp_path):
+    monkeypatch.setenv("SOVEREIGN_OWNER_INPUT_ROOT", str(tmp_path))
+    target = runtime._target_map()["neuro_openai_api_key"]
+    assert target["kind"] == "credential"
+    assert target["id"] not in runtime.DIRECT_UPLOAD_TARGET_IDS
+    assert target["path"] == tmp_path / "neuro_openai_api_key.txt"
+    runtime._atomic_write(target, "fixture-only-value")
+    assert target["path"].read_text() == "fixture-only-value"
+    assert target["path"].stat().st_mode & 0o777 == 0o600
+
+
+def test_neuro_target_cannot_be_redirected_to_an_existing_provider(monkeypatch, tmp_path):
+    import json
+
+    monkeypatch.setenv("SOVEREIGN_OWNER_INPUT_ROOT", str(tmp_path))
+    monkeypatch.setenv("SOVEREIGN_OWNER_INPUT_TARGETS_JSON", json.dumps({
+        "neuro_openai_api_key": {"path": str(tmp_path / "openrouter_api_key.txt")},
+    }))
+    with pytest.raises(RuntimeError, match="fixed credential target"):
+        runtime._target_map()
+
+
+def test_neuro_credential_http_lifecycle_with_disposable_postgres(monkeypatch, tmp_path):
+    from functools import wraps
+    from uuid import uuid4
+
+    from flask import Flask, g, request
+    import psycopg2
+    from psycopg2 import extras, sql
+
+    dsn = os.getenv("SOVEREIGN_RUNTIME_TEST_DSN")
+    if not dsn:
+        pytest.skip("Requires the disposable PostgreSQL service used in backend CI")
+    schema = "owner_input_test_" + uuid4().hex
+    owner, other = str(uuid4()), str(uuid4())
+    storage = tmp_path / "protected"
+    monkeypatch.setenv("SOVEREIGN_OWNER_INPUT_ROOT", str(storage))
+    monkeypatch.setenv("SOVEREIGN_OWNER_ADMIN_ID", owner)
+    monkeypatch.setenv("SOVEREIGN_OWNER_REQUEST_KEY", "fixture-bridge")
+    monkeypatch.delenv("SOVEREIGN_OWNER_INPUT_TARGETS_JSON", raising=False)
+
+    def connection():
+        return psycopg2.connect(dsn, options="-c search_path=" + schema, cursor_factory=extras.RealDictCursor)
+
+    def fixture_authenticate(handler):
+        """Authentication boundary double. The production Owner check still runs."""
+        @wraps(handler)
+        def authenticated(*args, **kwargs):
+            identity = request.headers.get("X-Test-Admin")
+            if identity not in {owner, other}:
+                return {"error": "unauthenticated fixture"}, 401
+            g.admin = {"id": identity}
+            return handler(*args, **kwargs)
+        return authenticated
+
+    control = psycopg2.connect(dsn)
+    try:
+        with control, control.cursor() as cursor:
+            cursor.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        with connection() as db, db.cursor() as cursor:
+            cursor.execute((BACKEND_ROOT / "migrations/017_owner_input_requests.sql").read_text())
+        app = Flask(__name__)
+        runtime.register_owner_input_routes(
+            app, require_admin=fixture_authenticate, get_connection=connection,
+            get_current_admin=lambda: g.get("admin"),
+        )
+        client = app.test_client()
+        internal = "/api/internal/owner-input/requests"
+        bridge = {"X-Sovereign-Owner-Request-Key": "fixture-bridge"}
+        request_data = {"targetId": "neuro_openai_api_key", "fieldLabel": "Untrusted label"}
+        assert client.post(internal, json=request_data).status_code == 401
+        created = client.post(internal, json=request_data, headers=bridge)
+        assert created.status_code == 201
+        metadata = created.json["request"]
+        assert metadata["fieldLabel"] == "Neuro OpenAI API-Key"
+        assert "directUpload" not in metadata
+        assert not storage.exists()
+
+        request_id = metadata["id"]
+        resolve = f"/api/admin/owner-input/requests/{request_id}/resolve?decision=yes"
+        protected_value = b"fixture-protected-value"
+        assert client.post(resolve, data=protected_value).status_code == 401
+        assert client.post(resolve, data=protected_value, headers={"X-Test-Admin": other}).status_code == 403
+        assert not storage.exists()
+
+        owner_headers = {"X-Test-Admin": owner, "Content-Type": "application/octet-stream"}
+        accepted = client.post(resolve, data=protected_value, headers=owner_headers)
+        assert accepted.status_code == 200
+        assert accepted.json["protectedValueReturned"] is False
+        assert protected_value not in accepted.data
+        assert client.post(resolve, data=b"another-fixture-value", headers=owner_headers).status_code == 409
+        readback = client.get(f"{internal}/{request_id}", headers=bridge)
+        assert readback.json["request"]["status"] == "consumed"
+        assert "no-store" in readback.headers["Cache-Control"]
+        assert protected_value not in readback.data
+        saved_key = storage / "neuro_openai_api_key.txt"
+        assert saved_key.read_bytes() == protected_value
+        assert saved_key.stat().st_mode & 0o777 == 0o600
+    finally:
+        with control, control.cursor() as cursor:
+            cursor.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))
+        control.close()

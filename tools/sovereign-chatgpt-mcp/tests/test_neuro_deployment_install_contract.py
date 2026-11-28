@@ -65,7 +65,7 @@ BASELINE_PREDECESSOR_SEMANTIC_SHA256 = (
 )
 
 
-def test_launcher_preserves_every_existing_registration_and_adds_one_teacher_registration() -> None:
+def test_launcher_preserves_registration_order_and_adds_advisory_registration() -> None:
     launcher = (ROOT / "launcher.py").read_text("utf-8")
     tree = ast.parse(launcher)
     registrations: list[str] = []
@@ -97,6 +97,7 @@ def test_launcher_preserves_every_existing_registration_and_adds_one_teacher_reg
         "toolchain_composition",
         "continuity",
         "operating_profile",
+        "neuro_api_advice",
         "neuro_teaching_tools",
     ]
     registration = "neuro_teaching_tools.register(server.mcp, server.runtime)"
@@ -182,8 +183,8 @@ def test_installer_binds_revision_policy_permissions_and_preserves_predecessor_s
         'docker compose up -d --no-build --force-recreate --remove-orphans'
     )
 
-    assert 'EXPECTED_MCP_TOOL_COUNT="261"' in script
-    assert 'EXPECTED_MCP_TOOL_COUNT="267"' in script.split('INSTALL_STAGE="configure_private_owner_mode"', 1)[1]
+    assert 'EXPECTED_MCP_TOOL_COUNT="262"' in script
+    assert 'EXPECTED_MCP_TOOL_COUNT="268"' in script.split('INSTALL_STAGE="configure_private_owner_mode"', 1)[1]
     assert 'deployment_registry_probe.py surface "${EXPECTED_MCP_TOOL_COUNT}"' in script
     assert 'deployment_registry_probe.py snapshot "${EXPECTED_MCP_TOOL_COUNT}"' in script
     assert 'SOVEREIGN_EXPECTED_MCP_TOOL_COUNT="$EXPECTED_MCP_TOOL_COUNT"' in script
@@ -230,7 +231,7 @@ def test_installer_binds_revision_policy_permissions_and_preserves_predecessor_s
         "docker rm -f sovereign-chatgpt-mcp"
     )
     assert 'replacement MCP removed predecessor tools' in script
-    assert '244-tool predecessor did not receive exactly the six approved additions' in script
+    assert '244-tool predecessor did not receive exactly the seven approved additions' in script
     assert "previous_count = 0\nadditions = []" in script
     assert "changed_compatible_contracts: list[str] = []" in script
     assert "incompatible_contracts: list[dict[str, Any]] = []" in script
@@ -484,7 +485,7 @@ print(json.dumps({
     predecessor_registry["tools"] = [
         item
         for item in predecessor_registry["tools"]
-        if item["name"] not in EXPECTED_NEURO_TOOLS | EXPECTED_AURION_TOOLS | EXPECTED_AGENT_ZERO_TOOLS | EXPECTED_SSH_TOOLS | EXPECTED_WORKSPACE_TOOLS | EXPECTED_ASHEN_TOOLS | {"n8n_workflow_plan", "n8n_workflow_apply", "wolfram_cag_runtime_evidence_bind", "wolfram_source_intelligence"}
+        if item["name"] not in EXPECTED_NEURO_TOOLS | EXPECTED_AURION_TOOLS | EXPECTED_AGENT_ZERO_TOOLS | EXPECTED_SSH_TOOLS | EXPECTED_WORKSPACE_TOOLS | EXPECTED_ASHEN_TOOLS | {"n8n_workflow_plan", "n8n_workflow_apply", "wolfram_cag_runtime_evidence_bind", "wolfram_source_intelligence", "neuro_api_advice"}
     ]
     predecessor_registry["toolCount"] = len(predecessor_registry["tools"])
     predecessor_registry["registrySnapshotSha256"] = "0" * 64
@@ -570,7 +571,7 @@ print(json.dumps({
     )
     assert compatibility.returncode == 0, compatibility.stderr
     compatibility_receipt = json.loads(compatibility.stdout.strip().splitlines()[-1])
-    assert set(compatibility_receipt["additions"]) == EXPECTED_NEURO_TOOLS | EXPECTED_AURION_TOOLS | EXPECTED_AGENT_ZERO_TOOLS | EXPECTED_SSH_TOOLS | EXPECTED_WORKSPACE_TOOLS | EXPECTED_ASHEN_TOOLS | {"wolfram_cag_runtime_evidence_bind", "wolfram_source_intelligence"}
+    assert set(compatibility_receipt["additions"]) == EXPECTED_NEURO_TOOLS | EXPECTED_AURION_TOOLS | EXPECTED_AGENT_ZERO_TOOLS | EXPECTED_SSH_TOOLS | EXPECTED_WORKSPACE_TOOLS | EXPECTED_ASHEN_TOOLS | {"wolfram_cag_runtime_evidence_bind", "wolfram_source_intelligence", "neuro_api_advice"}
     assert set(compatibility_receipt["changedCompatibleContracts"]) == (
         EXPECTED_COMPATIBLE_PREDECESSOR_DRIFT | {"mcp_tool_contract_registry", "mcp_registry_snapshot_verify"}
     )
@@ -1154,11 +1155,11 @@ def test_installer_runs_a_clean_real_registry_neuro_canary_without_selected_tool
 @pytest.mark.parametrize(
     ("admin_scopes", "wolfram_enabled", "expected_tool_count"),
     (
-        ("", "0", 267),
-        ("aurion.admin.read", "0", 297),
-        ("aurion.admin.read", "1", 302),
-        ("aurion.admin.read aurion.admin.assets.write aurion.admin.authoring.write", "0", 315),
-        ("aurion.admin.read aurion.admin.assets.write aurion.admin.authoring.write", "1", 320),
+        ("", "0", 268),
+        ("aurion.admin.read", "0", 298),
+        ("aurion.admin.read", "1", 303),
+        ("aurion.admin.read aurion.admin.assets.write aurion.admin.authoring.write", "0", 316),
+        ("aurion.admin.read aurion.admin.assets.write aurion.admin.authoring.write", "1", 321),
     ),
 )
 def test_exact_embedded_neuro_canary_runs_against_the_real_local_registry(
@@ -1354,20 +1355,20 @@ def test_installer_counts_the_declared_admin_lane_without_learning_from_live_reg
         "AURION_ADMIN_MCP_WOLFRAM_ENABLED": "0",
     }
     for scopes, wolfram, expected in (
-        ("aurion.admin.read", "0", 297),
-        ("aurion.admin.read", "1", 302),
-        ("aurion.admin.read aurion.admin.assets.write aurion.admin.authoring.write", "0", 315),
-        ("aurion.admin.read aurion.admin.assets.write aurion.admin.authoring.write", "1", 320),
+        ("aurion.admin.read", "0", 298),
+        ("aurion.admin.read", "1", 303),
+        ("aurion.admin.read aurion.admin.assets.write aurion.admin.authoring.write", "0", 316),
+        ("aurion.admin.read aurion.admin.assets.write aurion.admin.authoring.write", "1", 321),
     ):
         result = subprocess.run(
-            [sys.executable, "-", "267"], input=embedded, cwd=ROOT,
+            [sys.executable, "-", "268"], input=embedded, cwd=ROOT,
             env={**environment, "AURION_ADMIN_MCP_SCOPES": scopes, "AURION_ADMIN_MCP_WOLFRAM_ENABLED": wolfram},
             text=True, capture_output=True, timeout=30, check=False,
         )
         assert result.returncode == 0, result.stderr
         assert int(result.stdout.strip()) == expected
     denied = subprocess.run(
-        [sys.executable, "-", "267"], input=embedded, cwd=ROOT,
+        [sys.executable, "-", "268"], input=embedded, cwd=ROOT,
         env={**environment, "AURION_ADMIN_MCP_SCOPES": "invalid.scope"},
         text=True, capture_output=True, timeout=30, check=False,
     )
@@ -1394,13 +1395,13 @@ def test_private_owner_admin_registry_matches_the_installer_scope_contract(tmp_p
         "SOVEREIGN_NEURO_RUNTIME_STATE_ROOT": str(tmp_path / "neuro"),
         "SOVEREIGN_NEURO_RUNTIME_TRACKING_ENABLED": "0",
     }
-    expected = subprocess.run([sys.executable, "-", "267"], input=calculator,
+    expected = subprocess.run([sys.executable, "-", "268"], input=calculator,
         cwd=ROOT, env=environment, text=True, capture_output=True, timeout=30, check=False)
     actual = subprocess.run([sys.executable, "-c", "import launcher; print(len({tool.name for tool in launcher.mcp._tool_manager.list_tools()}))"],
         cwd=ROOT, env=environment, text=True, capture_output=True, timeout=30, check=False)
     assert expected.returncode == 0, expected.stderr
     assert actual.returncode == 0, actual.stderr
-    assert int(expected.stdout.strip()) == 297
+    assert int(expected.stdout.strip()) == 298
     assert int(actual.stdout.strip().splitlines()[-1]) >= int(expected.stdout.strip())
 
 
@@ -1423,7 +1424,7 @@ def test_ci_packages_and_independently_reads_back_the_neuro_runtime(tmp_path: Pa
         "skills/sovereign-neuro-teaching-runtime/SKILL.md",
     ):
         assert path in workflow
-    assert "assert len(tool_names) >= 261" in workflow
+    assert "assert len(tool_names) >= 262" in workflow
     assert "n8n_workflow_plan" in deployment_surface
     assert "n8n_workflow_apply" in deployment_surface
     assert "assert len(tool_names - expected_tools) >= 255" in deployment_surface
