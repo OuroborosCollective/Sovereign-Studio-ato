@@ -12,12 +12,6 @@ TOOLCHAIN_INSTALLER="$TOOLCHAIN_SOURCE/deploy/install-on-vps.sh"
 TOOLCHAIN_COMMON_SOURCE="$SOURCE_DIR/tools/sovereign-legacy-mcp-common"
 TOOLCHAIN_REVISION_MARKER="/opt/sovereign-legacy-mcp/sovereign-toolchain/.sovereign-source-revision"
 TOOLCHAIN_N8N_EVIDENCE_KEY="/etc/sovereign-toolchain/n8n-evidence.key"
-TOOLCHAIN_ROLLBACK_ROOT="/opt/sovereign-legacy-mcp/.installer-backups"
-TOOLCHAIN_ROLLBACK_MANIFEST="$TOOLCHAIN_ROLLBACK_ROOT/last-install.json"
-TOOLCHAIN_ROLLBACK_HELPER="$TOOLCHAIN_ROLLBACK_ROOT/rollback-last-install.py"
-TOOLCHAIN_MANIFEST_BEFORE_SHA="absent"
-TOOLCHAIN_ROLLBACK_CHECK_ENABLED=0
-TOOLCHAIN_ROLLBACK_VERIFIED=0
 BROKER_ENV="/opt/sovereign-chatgpt-tools/broker.env"
 GHCR_ENV="${SOVEREIGN_MCP_GHCR_ENV:-/opt/sovereign-chatgpt-tools/.ghcr.env}"
 OWNER_GITHUB_TOKEN_FILE="${SOVEREIGN_MCP_GITHUB_TOKEN_FILE:-/opt/sovereign-owner-managed/github_owner_token.txt}"
@@ -109,70 +103,16 @@ wait_for_broker_ready() {
   return 1
 }
 
-recover_control_plane() {
-  set +e
-  systemctl restart sovereign-chatgpt-command-worker.service
-  systemctl restart sovereign-chatgpt-broker.service
-  wait_for_broker_ready || true
-  if [[ -f /opt/sovereign-chatgpt-tools/docker-compose.yml ]]; then
-    BROKER_GID="$(getent group sovereign-mcp | cut -d: -f3)"
-    if [[ "$BROKER_GID" =~ ^[0-9]+$ ]]; then
-      BROKER_GID="$BROKER_GID" docker compose \
-        --project-directory /opt/sovereign-chatgpt-tools \
-        --file /opt/sovereign-chatgpt-tools/docker-compose.yml \
-        up -d --no-build --force-recreate sovereign-chatgpt-mcp
-    fi
-  fi
-  if [[ "$SELF_UPDATE_TUNNEL_MODE" == "required" ]]; then
-    systemctl restart sovereign-openai-tunnel.service
-  fi
-  set -e
-}
-
-toolchain_manifest_fingerprint() {
-  if [[ ! -e "$TOOLCHAIN_ROLLBACK_MANIFEST" ]]; then
-    printf 'absent\n'
-    return 0
-  fi
-  [[ -f "$TOOLCHAIN_ROLLBACK_MANIFEST" && ! -L "$TOOLCHAIN_ROLLBACK_MANIFEST" ]] || return 1
-  [[ "$(stat -c %u "$TOOLCHAIN_ROLLBACK_MANIFEST")" == "0" ]] || return 1
-  [[ "$(stat -c %a "$TOOLCHAIN_ROLLBACK_MANIFEST")" == "600" ]] || return 1
-  sha256sum "$TOOLCHAIN_ROLLBACK_MANIFEST" | awk '{print $1}'
-}
-
-rollback_toolchain_if_changed() {
-  [[ "$TOOLCHAIN_ROLLBACK_CHECK_ENABLED" == "1" ]] || return 0
-  [[ "$TOOLCHAIN_ROLLBACK_VERIFIED" != "1" ]] || return 0
-  local after_sha
-  after_sha="$(toolchain_manifest_fingerprint)" || return 1
-  [[ "$after_sha" != "$TOOLCHAIN_MANIFEST_BEFORE_SHA" ]] || return 0
-  [[ -f "$TOOLCHAIN_ROLLBACK_HELPER" && ! -L "$TOOLCHAIN_ROLLBACK_HELPER" ]] || return 1
-  python3 "$TOOLCHAIN_ROLLBACK_HELPER" rollback \
-    --expected-installed-revision "$EXPECTED_REVISION" >/dev/null || return 1
-  TOOLCHAIN_ROLLBACK_VERIFIED=1
-}
-
 handle_failure() {
   local exit_code="$1"
   local detail="$2"
-  local rollback_state="not-required"
   trap - ERR
-  if rollback_toolchain_if_changed; then
-    if [[ "$TOOLCHAIN_ROLLBACK_VERIFIED" == "1" ]]; then
-      rollback_state="verified"
-    fi
-  else
-    rollback_state="failed"
-    exit_code=70
-  fi
-  recover_control_plane
-  write_status FAILED "${EXPECTED_REVISION:-}" "stage=${CURRENT_STAGE}; ${detail}; toolchain_rollback=${rollback_state}; recovery attempted"
+  write_status FAILED "${EXPECTED_REVISION:-}" "stage=${CURRENT_STAGE}; ${detail}; automatic rollback disabled"
   exit "$exit_code"
 }
 
 on_error() {
   local exit_code="$?"
-  # Status compatibility prefix: stage=${CURRENT_STAGE}; self-update command failed; recovery attempted
   handle_failure "$exit_code" "self-update command failed"
 }
 trap on_error ERR
@@ -381,8 +321,6 @@ unset CHECKED_OUT_REVISION
 
 CURRENT_STAGE="install_control_plane"
 write_status INSTALLING "$EXPECTED_REVISION" "installing private ChatGPT MCP and broker from the CI-built immutable image"
-TOOLCHAIN_MANIFEST_BEFORE_SHA="$(toolchain_manifest_fingerprint)"
-TOOLCHAIN_ROLLBACK_CHECK_ENABLED=1
 INSTALL_LOG="$(mktemp)"
 if ! SOVEREIGN_MCP_EXPECTED_REVISION="$EXPECTED_REVISION" \
   SOVEREIGN_MCP_DEPLOYMENT_SOURCE_SCOPE=full-repository \
@@ -613,4 +551,3 @@ else
 fi
 rm -f "$REQUEST_FILE"
 write_status UPDATED "$EXPECTED_REVISION" "$COMPLETION_DETAIL" "$RUNNING_IMAGE_DIGEST"
-TOOLCHAIN_ROLLBACK_CHECK_ENABLED=0

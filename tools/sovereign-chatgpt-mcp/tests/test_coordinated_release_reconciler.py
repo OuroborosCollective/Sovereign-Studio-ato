@@ -624,6 +624,7 @@ def test_unexpected_runtime_readback_failure_stays_redacted_and_retains_mutation
     [
         ("preflight", "UNKNOWN", None),
         ("backup_existing_control_plane", "UNKNOWN", None),
+        ("auth_proxy_public_routing_preflight", "NOT_PERFORMED", False),
         ("replace_mcp_container", "PERFORMED", True),
     ],
 )
@@ -642,7 +643,7 @@ def test_mcp_failure_uses_observed_effect_instead_of_desired_drift(
                 "outputSha256": "7" * 64,
                 "installerDiagnostic": {
                     "stage": installer_stage,
-                    "rollbackAttempted": installer_stage != "preflight",
+                    "rollbackAttempted": installer_stage == "replace_mcp_container",
                 },
             },
         )
@@ -670,8 +671,11 @@ def test_mcp_failure_uses_observed_effect_instead_of_desired_drift(
         "rollbackAttempted": False,
     }
     assert "rollback" not in result
-    assert result["retryable"] is True
-    assert result["nextAction"] == "RETRY_MCP_ONLY"
+    proxy_preflight_blocked = installer_stage == "auth_proxy_public_routing_preflight"
+    assert result["retryable"] is not proxy_preflight_blocked
+    assert result["nextAction"] == (
+        "REPAIR_PUBLIC_AUTH_PROXY_THEN_RETRY_MCP" if proxy_preflight_blocked else "RETRY_MCP_ONLY"
+    )
 
 
 def test_mcp_failure_preserves_new_backend_and_never_invokes_backend_rollback(

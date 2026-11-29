@@ -44,6 +44,7 @@ OPERATOR_SECRET_MARKERS = (
 ALLOWED_TARGETS = {
     "github_token": "GitHub Zugriffsschlüssel / PAT",
     "openai_api_key": "OpenAI API-Key",
+    "neuro_openai_api_key": "Neuro OpenAI API-Key",
     "openrouter_api_key": "OpenRouter API-Key für bezahlte Modelle",
     "openrouter_free_api_key": "OpenRouter API-Key nur für kostenlose Modelle",
     "openrouter_management_api_key": "OpenRouter Management API Key",
@@ -134,6 +135,26 @@ class OwnerInputClient:
         payload = response.json()
         if not isinstance(payload, dict):
             raise RuntimeError("Owner-Freigabe-Backend lieferte keine gültige Antwort")
+        return payload
+
+    def neuro_advice(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Send only review data to the protected backend without redirects or retries."""
+        if self.base_url != "http://sovereign-backend:8787":
+            raise RuntimeError("Neuro backend origin is not the internal service")
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+                response = session.post(
+                    self.base_url + "/api/internal/neuro/advice",
+                    headers=self._headers(), json=body, timeout=(3, 20), allow_redirects=False,
+                )
+                if response.status_code != 200:
+                    raise RuntimeError("Neuro backend response unavailable")
+                payload = response.json()
+        except (requests.RequestException, ValueError):
+            raise RuntimeError("Neuro backend response unavailable") from None
+        if not isinstance(payload, dict):
+            raise RuntimeError("Neuro backend response invalid")
         return payload
 
     def create_request(

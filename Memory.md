@@ -1394,3 +1394,14 @@ Open: Final PR-head CI and main readback. Live route catalog lacks both entries,
 Change and finding: PR #2461 checks the MCP-specific FusionAuth routes and carries the four existing Ashen pins from the managed configuration into the host broker. The previous installer omitted all four pins, leaving the adapter unconfigured after installation.
 Evidence: Against base `c30832586ddb61e2c47d3a077237b3af86276030`, the actual installer filter failed the new test before the fix. All 8 Ashen and 12 proxy-routing regressions passed afterward. The live broker remained on `8fe2589f73c12bc3128147d7664e8c19e26f66d8` with 0/4 Ashen tools.
 Open: Verify exact-head CI, resolve the existing OAuth proxy distribution and authenticated discovery, then validate the approved immutable rollout with a rollback receipt and the live Unity Director.
+### 2026-11-28 — Neuro advisory pilot and protected Owner input
+Status: PARTIAL — repository implementation, API dispatch disabled pending provider-backed free-credit admission.
+Change: Added the single-turn Agents SDK advisory tool, existing Owner UI target `neuro_openai_api_key` and ChatGPT-MCP fallback. Model advice carries no execution authority.
+Evidence: Base `c30832586ddb61e2c47d3a077237b3af86276030`. Local RED reproduced both missing registrations. Focused MCP/installer/ledger checks passed (105), with 23 advisory checks including real SDK 0.18.2 against an upstream HTTP fixture. The private registry comparison preserved all 302 prior tool contracts and added one. Backend Owner contract checks passed (20); the disposable PostgreSQL HTTP case requires backend CI.
+Learned: The dated Owner billing readback describes billing state. Safe dispatch requires fresh project/key binding and atomic grant-only reservation and settlement. Exact-head CI and immutable runtime readback are separate evidence. Owner approval precedes merge and deployment.
+
+### 2026-11-29 — Neuro advisory billing through the OpenAI project
+
+Status is partial pending exact-head CI, merge approval and immutable deployment. The Owner approved billable inference with the limit managed in OpenAI. The backend uses the dedicated protected credential and explicit project with an opt-in that defaults to disabled. Provider or transport failures retain the ChatGPT-MCP review path.
+
+Local evidence includes 84 MCP tests, 36 backend tests, one PostgreSQL-dependent skip and all 303 private tool registrations preserved. The live OpenAI model metadata preflight returned HTTP 200 for GPT-5.4 mini in the selected project and 401 for an invalid project control. Terra returned 404. Model metadata establishes project and catalog access. A minimal inference canary and independent billing readback remain pending.

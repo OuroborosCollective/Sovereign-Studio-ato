@@ -144,20 +144,78 @@ def test_compose_preflight_runs_before_host_control_plane_restart() -> None:
     assert compose_index < start_index < broker_restart_index < container_replace_index
 
 
-def test_failed_install_restores_previous_files_services_container_and_tunnel() -> None:
+def test_proxy_preflight_precedes_control_plane_mutations() -> None:
     script = INSTALLER.read_text("utf-8")
+    preflight = script.index('INSTALL_STAGE="auth_proxy_public_routing_preflight"')
+    backup = script.index('INSTALL_STAGE="backup_existing_control_plane"')
+    replace = script.index('INSTALL_STAGE="replace_mcp_container"')
+    final_check = script.index('INSTALL_STAGE="verify_auth_proxy_public_routing"')
+    assert preflight < backup < replace < final_check
+    assert '"$SOURCE_DIR/deploy/repair-auth-proxy-routing.py" --preflight' in script[preflight:backup]
+    assert '|| fail "public auth proxy prerequisite check failed before MCP installation"' in script[preflight:backup]
+    assert '"$SOURCE_DIR/deploy/repair-auth-proxy-routing.py"' in script[final_check:]
+    assert '|| fail "public auth proxy verification failed after MCP installation"' in script[final_check:]
 
-    assert "backup_control_plane_file()" in script
-    assert "restore_control_plane_files()" in script
-    assert "recover_previous_control_plane()" in script
-    assert 'ROLLBACK_ARMED=1' in script
-    assert 'rollback_attempted=%s' in script
-    assert '[[ "$exit_code" -ne 0 ]] || exit_code=1' in script
-    assert 'docker compose \\\n        --project-directory "$INSTALL_ROOT"' in script
-    assert 'up -d --no-build --force-recreate sovereign-chatgpt-mcp' in script
-    assert 'systemctl restart sovereign-openai-tunnel.service' in script
-    assert 'INSTALL_COMPLETED=1' in script
-    assert 'ROLLBACK_ARMED=0' in script
+
+def test_failed_mcp_release_keeps_target_revision_and_manual_recovery_evidence(tmp_path) -> None:
+    installer = INSTALLER.read_text("utf-8")
+    handler = installer.split("on_installer_exit() {", 1)[1].split("\ntrap on_installer_exit EXIT", 1)[0]
+    backup = tmp_path / "manual-recovery"
+    backup.mkdir()
+    manifest = backup / "manifest.tsv"
+    manifest.write_text("fixture backup\n", "utf-8")
+    marker = tmp_path / "runtime-image"
+    marker.write_text("candidate\n", "utf-8")
+    harness = r'''
+set -Eeuo pipefail
+INSTALL_STAGE=verify_auth_proxy_public_routing
+INSTALL_FAILURE_REASON="public routing check failed"
+INSTALL_COMPLETED=0
+ROLLBACK_ARMED=1
+TOOLCHAIN_ROLLBACK_ARMED=1
+ROLLBACK_DIR="$1"
+RUNTIME_MARKER="$2"
+recover_previous_control_plane() { printf 'predecessor\n' > "$RUNTIME_MARKER"; }
+rollback_revision_bound_toolchain() { return 0; }
+'''
+    completed = subprocess.run(
+        ["bash", "-c", harness + "on_installer_exit() {" + handler + "\ntrap on_installer_exit EXIT\nexit 9",
+         "installer-failure", str(backup), str(marker)],
+        capture_output=True, text=True, check=False,
+    )
+    assert completed.returncode == 9
+    assert marker.read_text("utf-8") == "candidate\n"
+    assert manifest.read_text("utf-8") == "fixture backup\n"
+    assert "rollback_attempted=0" in completed.stderr
+    assert "toolchain_rollback=disabled" in completed.stderr
+    assert "verify_auth_proxy_public_routing" in completed.stderr
+
+
+def test_failed_self_update_records_failure_without_recreating_the_service(tmp_path) -> None:
+    updater = UPDATER.read_text("utf-8")
+    handler = updater.split("handle_failure() {", 1)[1].split("\non_error() {", 1)[0]
+    trace = tmp_path / "events"
+    harness = r'''
+set -Eeuo pipefail
+TRACE="$1"
+CURRENT_STAGE=verify_end_to_end_mcp_container
+EXPECTED_REVISION=fixture
+TOOLCHAIN_ROLLBACK_VERIFIED=0
+rollback_toolchain_if_changed() { printf 'restore toolchain\n' >> "$TRACE"; }
+recover_control_plane() { printf 'restore control plane\n' >> "$TRACE"; }
+write_status() { printf '%s\n' "$@" >> "$TRACE"; }
+'''
+    completed = subprocess.run(
+        ["bash", "-c", harness + "handle_failure() {" + handler + "\nhandle_failure 8 'failed checks'",
+         "self-update-failure", str(trace)],
+        capture_output=True, text=True, check=False,
+    )
+    assert completed.returncode == 8
+    assert trace.read_text().splitlines() == [
+        "FAILED",
+        "fixture",
+        "stage=verify_end_to_end_mcp_container; failed checks; automatic rollback disabled",
+    ]
 
 
 def test_only_managed_environment_overlays_are_backed_up_and_mutated() -> None:

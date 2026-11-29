@@ -102,6 +102,27 @@ class AuthProxyRecoveryTests(unittest.TestCase):
                     MODULE.main()
                 effect.assert_not_called()
 
+    def test_metadata_preflight_is_read_only_when_endpoint_is_missing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "docker-compose.yml"
+            path.write_text(SOURCE)
+            unavailable = MODULE.urllib.error.HTTPError(
+                "https://arelogic.space/.well-known/oauth-protected-resource", 404, "Not Found", {}, None,
+            )
+            with (
+                patch.object(MODULE, "COMPOSE", path),
+                patch.object(MODULE.os, "geteuid", return_value=0),
+                patch.object(MODULE, "public_metadata", side_effect=unavailable) as metadata,
+                patch.object(MODULE, "run") as docker,
+            ):
+                with self.assertRaises(MODULE.urllib.error.HTTPError):
+                    MODULE.main(preflight=True)
+                metadata.assert_called_once_with("/.well-known/oauth-protected-resource")
+                docker.assert_not_called()
+            self.assertEqual(path.read_text(), SOURCE)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+
     def test_external_alias_allows_only_empty_default_ipam_normalization(self):
         before = {"services": {MODULE.SERVICE: {"image": "sovereign-mcp-auth-proxy:candidate",
             "labels": {MODULE.ROUTER + "rule": MODULE.HOST_RULE}, "networks": {}}}, "networks": {}}

@@ -1,7 +1,7 @@
 {
   "schemaVersion": "sovereign.llm-tool-boundary-review-ledger.v1",
   "detector": "tools/sovereign-chatgpt-mcp/llm_boundary_contract.py",
-  "sourceRevision": "c30832586ddb61e2c47d3a077237b3af86276030",
+  "sourceRevision": "104ada1f7a147634017719a7ddca5bbb1f75f718",
   "rawCandidateCount": 105,
   "canonicalCandidateCount": 82,
   "entries": [
@@ -1118,5 +1118,5 @@
       "rationale": "android_ui_surface_map scans repository, workflow, artifact, commit or diagnostic evidence for review; its text matching does not route user intent or authorize execution."
     }
   ],
-  "ledgerSha256": "1579e9617f9ac30fa3836381e4ef69e2c0cc34c25ec022af50627164e1c0250e"
+  "ledgerSha256": "35d821ebed6991fc23956d2114042845f42485cd56c59983a5fd5a788e99426a"
 }
