@@ -1097,7 +1097,7 @@ def ashen_neural_advice(
         "expected_source_sha": expected_source_sha,
         "expected_unity_sha": expected_unity_sha,
         "issues": issues,
-    }, timeout=115)
+    }, timeout=150)
 
 
 @mcp.tool(annotations=READ_ONLY)
