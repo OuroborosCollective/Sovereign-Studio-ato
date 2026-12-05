@@ -1,0 +1,161 @@
+name: Sovereign MCP Auth Proxy
+
+on:
+  pull_request:
+    paths:
+      - 'tools/sovereign-mcp-auth-proxy/**'
+      - '.github/workflows/sovereign-mcp-auth-proxy.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'tools/sovereign-mcp-auth-proxy/**'
+      - '.github/workflows/sovereign-mcp-auth-proxy.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mcp-auth-proxy-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  SOURCE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+  CAPTURED_BASELINE: 6b2b55fbf76f506914a6d30e94bffc4552384a82
+
+jobs:
+  verify-proxy:
+    name: Verify existing OAuth proxy and immutable candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout the exact candidate
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.SOURCE_REVISION }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build from the pinned base and exact source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+          test -z "$(git status --porcelain)"
+          mkdir -p "$RUNNER_TEMP/mcp-proxy-evidence"
+          docker build --platform linux/amd64 \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$SOURCE_REVISION" \
+            --label "org.opencontainers.image.title=sovereign-mcp-auth-proxy" \
+            --iidfile "$RUNNER_TEMP/mcp-proxy-evidence/image-id.txt" \
+            --tag "sovereign-mcp-auth-proxy:sha-$SOURCE_REVISION" \
+            tools/sovereign-mcp-auth-proxy
+
+      - name: Verify actual image source without executing it
+        run: |
+          set -euo pipefail
+          image_id="$(cat "$RUNNER_TEMP/mcp-proxy-evidence/image-id.txt")"
+          [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+          probe="proxy-source-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          trap 'docker rm -f "$probe" >/dev/null 2>&1 || true' EXIT
+          docker create --name "$probe" --network none --read-only --entrypoint /bin/true "$image_id"
+          docker cp "$probe:/app/src" "$RUNNER_TEMP/mcp-proxy-evidence/image-src"
+          docker cp "$probe:/app/package.json" "$RUNNER_TEMP/mcp-proxy-evidence/image-package.json"
+          docker cp "$probe:/app/pnpm-lock.yaml" "$RUNNER_TEMP/mcp-proxy-evidence/image-pnpm-lock.yaml"
+          diff -r tools/sovereign-mcp-auth-proxy/src "$RUNNER_TEMP/mcp-proxy-evidence/image-src"
+          cmp tools/sovereign-mcp-auth-proxy/package.json "$RUNNER_TEMP/mcp-proxy-evidence/image-package.json"
+          cmp tools/sovereign-mcp-auth-proxy/pnpm-lock.yaml "$RUNNER_TEMP/mcp-proxy-evidence/image-pnpm-lock.yaml"
+          docker rm "$probe"
+          test -z "$(docker ps -a --filter "name=^/$probe$" --format '{{.Names}}')"
+          trap - EXIT
+
+      - name: Reproduce HTTP regressions against the captured deployment source
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/mcp-proxy-evidence"
+          git show "$CAPTURED_BASELINE:tools/sovereign-mcp-auth-proxy/src/server.mjs" > "$out/server-baseline.mjs"
+          test "$(sha256sum "$out/server-baseline.mjs" | cut -d' ' -f1)" = 83b2248bab2387a1960c6c2ba1a11450d894662f0ae67155275a315dcf1fd1bc
+          image_id="$(cat "$out/image-id.txt")"
+          if docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+              --memory 256m --cpus 1 --pids-limit 64 \
+              -v "$GITHUB_WORKSPACE/tools/sovereign-mcp-auth-proxy/test:/app/test:ro" \
+              -v "$out/server-baseline.mjs:/app/src/server.mjs:ro" \
+              "$image_id" node --test test/protocol.test.mjs > "$out/http-baseline-red.log" 2>&1; then
+            cat "$out/http-baseline-red.log"
+            exit 1
+          else
+            baseline_exit="$?"
+          fi
+          cat "$out/http-baseline-red.log"
+          test "$baseline_exit" = 1
+          grep -Eq '^not ok [0-9]+' "$out/http-baseline-red.log"
+          test "$(grep -c '^not ok ' "$out/http-baseline-red.log")" -ge 4
+          if grep -Eq 'ERR_MODULE_NOT_FOUND|SyntaxError:' "$out/http-baseline-red.log"; then
+            exit 1
+          fi
+          printf '%s\n' "$baseline_exit" > "$out/http-baseline-exit-code.txt"
+
+      - name: Run all candidate authentication and HTTP regressions
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/mcp-proxy-evidence"
+          image_id="$(cat "$out/image-id.txt")"
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --memory 256m --cpus 1 --pids-limit 64 \
+            -v "$GITHUB_WORKSPACE/tools/sovereign-mcp-auth-proxy/test:/app/test:ro" \
+            "$image_id" sh -ec 'node --test test/*.test.mjs' \
+            | tee "$out/candidate-tests.log"
+
+      - name: Export candidate and revision-bound evidence
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/mcp-proxy-evidence"
+          image_id="$(cat "$out/image-id.txt")"
+          docker image inspect "$image_id" > "$out/image-inspect.json"
+          docker save "sovereign-mcp-auth-proxy:sha-$SOURCE_REVISION" | gzip -n > "$out/sovereign-mcp-auth-proxy.tar.gz"
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+          test -z "$(git status --porcelain)"
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+          out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'mcp-proxy-evidence'
+          digest = lambda p: hashlib.file_digest(p.open('rb'), 'sha256').hexdigest()
+          inspected, = json.loads((out / 'image-inspect.json').read_text())
+          revision = os.environ['SOURCE_REVISION']
+          labels = inspected['Config']['Labels']
+          assert inspected['Id'] == (out / 'image-id.txt').read_text().strip()
+          assert labels['org.opencontainers.image.revision'] == revision
+          assert labels['org.opencontainers.image.source'] == 'https://github.com/' + os.environ['GITHUB_REPOSITORY']
+          assert inspected['Os'] == 'linux' and inspected['Architecture'] == 'amd64'
+          root = pathlib.Path('tools/sovereign-mcp-auth-proxy')
+          files = sorted((root / 'src').glob('*.mjs')) + [root / n for n in ('Dockerfile', 'package.json', 'pnpm-lock.yaml')]
+          receipt = {
+              'schema': 'sovereign.mcp-auth-proxy.ci-candidate.v1',
+              'sourceRepository': os.environ['GITHUB_REPOSITORY'],
+              'sourceRevision': revision,
+              'sourceTree': subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], text=True).strip(),
+              'imageId': inspected['Id'],
+              'archiveSha256': digest(out / 'sovereign-mcp-auth-proxy.tar.gz'),
+              'capturedBaselineRevision': os.environ['CAPTURED_BASELINE'],
+              'capturedBaselineServerSha256': digest(out / 'server-baseline.mjs'),
+              'baselineExitCode': int((out / 'http-baseline-exit-code.txt').read_text()),
+              'baselineLogSha256': digest(out / 'http-baseline-red.log'),
+              'candidateLogSha256': digest(out / 'candidate-tests.log'),
+              'sourceFiles': {str(p): digest(p) for p in files},
+              'runUrl': 'https://github.com/' + os.environ['GITHUB_REPOSITORY'] + '/actions/runs/' + os.environ['GITHUB_RUN_ID'],
+              'scope': 'CI_HTTP_AND_AUTHENTICATION_CONTRACTS',
+              'productionDeployed': False,
+              'liveOwnerAuthenticationVerified': False,
+          }
+          (out / 'provenance.json').write_text(json.dumps(receipt, indent=2) + '\n')
+          (out / 'SHA256SUMS').write_text(''.join(digest(p) + '  ' + p.name + '\n' for p in sorted(out.iterdir()) if p.is_file() and p.name != 'SHA256SUMS'))
+          print(json.dumps(receipt))
+          PY
+
+      - name: Preserve evidence and candidate without deployment
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: sovereign-mcp-auth-proxy-${{ env.SOURCE_REVISION }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mcp-proxy-evidence/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

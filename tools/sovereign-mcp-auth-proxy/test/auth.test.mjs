@@ -70,3 +70,21 @@ test("akzeptiert nur einen syntaktisch eindeutigen Bearer-Header", () => {
   assert.equal(parseBearerAuthorization("Basic value"), null);
   assert.equal(parseBearerAuthorization(undefined), null);
 });
+
+test("verwirft fremde Audience, Issuer, Signatur und abgelaufene echte Test-JWTs", async () => {
+  await withJwks(async (privateKey, jwksUrl) => {
+    const verify = createAccessVerifier({ issuer, jwksUrl, audience,
+      requiredScope: "sovereign:mcp:use", allowedSubjects: new Set(["approved-owner"]) });
+    const { privateKey: unrelatedKey } = await generateKeyPair("RS256");
+    const now = Math.floor(Date.now() / 1000);
+    for (const mismatch of [{ audience: "https://different-resource.example/mcp" },
+      { issuer: "https://different-issuer.example" }, { key: unrelatedKey }, { expiration: now - 60 }]) {
+      const signed = await new SignJWT({ scope: "sovereign:mcp:use" })
+        .setProtectedHeader({ alg: "RS256", kid: "test-key" })
+        .setIssuer(mismatch.issuer ?? issuer).setAudience(mismatch.audience ?? audience)
+        .setSubject("approved-owner").setIssuedAt(now - 120)
+        .setExpirationTime(mismatch.expiration ?? now + 60).sign(mismatch.key ?? privateKey);
+      assert.deepEqual(await verify(signed), { ok: false, reason: "verification_failed" });
+    }
+  });
+});

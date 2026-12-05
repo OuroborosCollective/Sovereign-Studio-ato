@@ -1,0 +1,38 @@
+{
+  "schema": "sovereign.mcp-auth-proxy.source-capture.v1",
+  "observedOn": "2026-12-05",
+  "sourcePath": "/opt/sovereign-chatgpt-tools/mcp-auth-proxy",
+  "sourceGitIdentityAvailable": false,
+  "observedImageId": "sha256:49e95118af402267921664b62003176f4b1b6259f294cc1b5da3fbf06f318430",
+  "observedImageOciLabelsAvailable": false,
+  "baselineCommit": "6b2b55fbf76f506914a6d30e94bffc4552384a82",
+  "files": {
+    ".dockerignore": "fd31dae9a86aee9053d0aaa0632c993d906434c5a0d921afb6558f385957a942",
+    ".gitignore": "0fcfc380296623750c4c78e15d7047ee484c38c2dc5aa90ddbf510ff01692ea7",
+    "Dockerfile": "090bb56472d59a026ff4f1970b7e3ebfd9b800a3f9a891fc6624912618aa0fda",
+    "package.json": "029d9de8d5e5bdc63975ea6e79c600292369f8ad21b0c65b57c39b8f7c2612d7",
+    "pnpm-lock.yaml": "5d763168283692fc1417642529dea75a72b9a7f4b641ea4bf11b0feebbea75d2",
+    "src/auth.mjs": "5bc6bdef107e54465390582c745d741a0467832b79466c32c8b7bdd056257a23",
+    "src/healthcheck.mjs": "f6e92a55660c2495e5acb262202087c8b5377d47932c99044604eece0920bee7",
+    "src/oauthBridge.mjs": "bd59b921cd66537be956b63ae646f997e1d46f6552172e50d04c847432b66230",
+    "src/server.mjs": "83b2248bab2387a1960c6c2ba1a11450d894662f0ae67155275a315dcf1fd1bc",
+    "test/auth.test.mjs": "1247ddc777aa257429000ba7ee3636a3d673f543127e74696020b7b5ba769385",
+    "test/oauthBridge.test.mjs": "5e0b085a66a335e07b9a141bac51cbe7ce5dbe6fcdf7e6e4944a767e8a511131",
+    "test/server.test.mjs": "0ed80c1027abe7cef6e14085f2a031199ce7dbc0d15860a2f995a4cc721ff8a2"
+  },
+  "capturedConfigurationSecrets": false,
+  "claim": "Host source snapshot plus independent readback of six running-container application/package files; these files match the recorded SHA-256 values. This is not a new-image or live OAuth-owner acceptance claim.",
+  "runningContainerSourceReadback": {
+    "method": "Docker archive readback; image code not executed for verification",
+    "files": [
+      "src/auth.mjs",
+      "src/healthcheck.mjs",
+      "src/oauthBridge.mjs",
+      "src/server.mjs",
+      "package.json",
+      "pnpm-lock.yaml"
+    ],
+    "allSixFilesMatchCapturedHashes": true,
+    "containerHasSourceMounts": false
+  }
+}
