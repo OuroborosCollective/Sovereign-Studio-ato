@@ -11,9 +11,12 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any
 
 SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -22,6 +25,84 @@ DEPT = re.compile(r"^[a-z][a-z0-9_]{2,48}$")
 REPO = "https://github.com/OuroborosCollective/ARPG-ARE-D4SC-LOGIC"
 ROOT = Path("/var/lib/unityarpg/.local/share/are-arpg")
 MAX_ISSUE_BYTES = 32768
+MAX_BRIDGE_OUTPUT_BYTES = 262144
+BRIDGE_TIMEOUT_SECONDS = 100
+BRIDGE_CLEANUP_GRACE_SECONDS = 35
+ADVICE_TIMEOUT_SECONDS = 140
+CONSULT_TIMEOUT_SECONDS = 170
+
+
+def remaining_seconds(deadline: float, limit: float, *, reserve: float = 0) -> float:
+    """Operational subprocess budget only; never simulation or game time."""
+    remaining = min(limit, deadline - time.monotonic() - reserve)
+    if remaining <= 0:
+        raise RuntimeError("ASHEN_OPERATION_TIMEOUT")
+    return remaining
+
+
+def run_bridge(argv: list[str], *, timeout: float,
+               cleanup_grace: float = BRIDGE_CLEANUP_GRACE_SECONDS) -> subprocess.CompletedProcess:
+    """Bound bridge output and allow its canonical SIGTERM cleanup before reaping.
+
+    The bridge owns its Docker containers and child process groups. A forced
+    kill cannot prove that cleanup happened and must be reported as unverified.
+    """
+    if timeout <= 0 or cleanup_grace <= 0:
+        raise ValueError("ASHEN_INVALID_PROCESS_LIMITS")
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          start_new_session=True) as process:
+        with selectors.DefaultSelector() as selector:
+            buffers = {}
+            for stream in (process.stdout, process.stderr):
+                os.set_blocking(stream.fileno(), False)
+                buffers[stream] = bytearray()
+                selector.register(stream, selectors.EVENT_READ)
+
+            def drain(wait: float, *, retain: bool) -> None:
+                for key, _ in selector.select(max(0, min(wait, 0.1))):
+                    stream = key.fileobj
+                    try:
+                        chunk = os.read(stream.fileno(), 8192)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        selector.unregister(stream)
+                        stream.close()
+                    elif retain:
+                        if len(buffers[stream]) + len(chunk) > MAX_BRIDGE_OUTPUT_BYTES:
+                            raise RuntimeError("ASHEN_BRIDGE_OUTPUT_LIMIT")
+                        buffers[stream].extend(chunk)
+
+            try:
+                while selector.get_map() or process.poll() is None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise RuntimeError("ASHEN_BRIDGE_TIMEOUT")
+                    drain(remaining, retain=True)
+                return subprocess.CompletedProcess(
+                    argv, process.returncode, bytes(buffers[process.stdout]),
+                    bytes(buffers[process.stderr]))
+            except BaseException:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                cleanup_deadline = time.monotonic() + cleanup_grace
+                while selector.get_map() or process.poll() is None:
+                    remaining = cleanup_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    # Discard after failure; cleanup may log, but cannot grow memory.
+                    drain(remaining, retain=False)
+                if selector.get_map() or process.poll() is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.wait(timeout=3)
+                    raise RuntimeError("ASHEN_BRIDGE_CLEANUP_UNVERIFIED") from None
+                raise
 
 def validate_owner(owner_mode: bool) -> bool:
     if owner_mode is not True:
@@ -87,8 +168,10 @@ class AshenBrokerAdapter:
     def __init__(self, private_owner_mode: bool):
         self.owner = private_owner_mode
 
-    def _config(self, source: str, unity: str):
+    def _config(self, source: str, unity: str, *, deadline: float | None = None):
         validate_owner(self.owner)
+        if deadline is None:
+            deadline = time.monotonic() + 40
         root_text = os.environ.get("SOVEREIGN_MCP_ASHEN_SOURCE_ROOT", "")
         source_pin = os.environ.get("SOVEREIGN_MCP_ASHEN_SOURCE_SHA", "")
         unity_pin = os.environ.get("SOVEREIGN_MCP_ASHEN_UNITY_SHA", "")
@@ -100,21 +183,40 @@ class AshenBrokerAdapter:
         worktree = Path(root_text).resolve(strict=True)
         if worktree == ROOT or not worktree.is_relative_to(ROOT):
             raise ValueError("ASHEN_UNTRUSTED_SOURCE_PATH")
+        # Verify the executable's checkout before reading its catalog or starting
+        # Python. A bridge cannot independently attest its own unverified source.
+        source_head = subprocess.run(["git", "-C", str(worktree), "rev-parse", "HEAD"],
+                                     capture_output=True, check=False,
+                                     timeout=remaining_seconds(deadline, 12))
+        source_status = subprocess.run(["git", "-C", str(worktree), "status", "--porcelain"],
+                                       capture_output=True, check=False,
+                                       timeout=remaining_seconds(deadline, 12))
+        source_remote = subprocess.run(["git", "-C", str(worktree), "remote", "get-url", "origin"],
+                                       capture_output=True, check=False,
+                                       timeout=remaining_seconds(deadline, 12))
+        if (source_head.returncode or source_status.returncode or source_remote.returncode
+                or source_head.stdout.decode().strip() != source_pin
+                or source_status.stdout
+                or source_remote.stdout.decode().strip().rstrip("/").removesuffix(".git").lower() != REPO.lower()):
+            raise ValueError("ASHEN_SOURCE_READBACK_MISMATCH")
         return worktree, source_pin, unity_pin, image_id
 
-    def advice(self, values: dict[str, Any]) -> dict[str, Any]:
+    def advice(self, values: dict[str, Any], *, deadline: float | None = None) -> dict[str, Any]:
         if not isinstance(values, dict):
             raise ValueError("ASHEN_INVALID_TOOL_ARGUMENTS")
+        if deadline is None:
+            deadline = time.monotonic() + ADVICE_TIMEOUT_SECONDS
         worktree, source_sha, unity_sha, image_id = self._config(
-            values.get("expected_source_sha"), values.get("expected_unity_sha"))
+            values.get("expected_source_sha"), values.get("expected_unity_sha"), deadline=deadline)
         catalog_path = worktree / "Tools/Director/neural_catalog.json"
         catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
         if catalog.get("unity") != "6000.6.8f1":
             raise ValueError("ASHEN_UNITY_PIN_MISMATCH")
         departments = {x["id"] for x in catalog["departments"]}
         meta, raw = validate_advice(values, source_sha, unity_sha, departments=departments)
-        # Do not trust a checked-out branch name: the bridge checks the actual
-        # full commit, clean status, origin, Unity status and Docker image.
+        # Reserve the complete canonical cleanup phase inside the caller budget.
+        bridge_timeout = remaining_seconds(deadline, BRIDGE_TIMEOUT_SECONDS,
+                                           reserve=BRIDGE_CLEANUP_GRACE_SECONDS)
         with tempfile.TemporaryDirectory(prefix="ashen-issue-", dir=str(ROOT)) as tmp:
             p = Path(tmp) / "issues.json"
             p.write_bytes(raw)
@@ -124,8 +226,8 @@ class AshenBrokerAdapter:
                     "--source", str(worktree), "--source-sha", source_sha,
                     "--unity-sha", unity_sha, "--issues-file", str(p),
                     "--image-id", image_id, "--department", meta["department"]]
-            proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  check=False, timeout=100)
+            proc = run_bridge(argv, timeout=bridge_timeout,
+                              cleanup_grace=BRIDGE_CLEANUP_GRACE_SECONDS)
         if proc.returncode != 0 or len(proc.stdout) > 262144 or len(proc.stderr) > 262144:
             raise RuntimeError("ASHEN_VERIFIED_BRIDGE_FAILED")
         data = json.loads(proc.stdout.decode("utf-8", "strict"))
@@ -140,29 +242,19 @@ class AshenBrokerAdapter:
         return {"ok": True, "status": "ADVISORY_ONLY",
                 "inputSource": meta["sourceVerification"], "result": data}
 
-    def status(self, values: dict[str, Any]) -> dict[str, Any]:
+    def status(self, values: dict[str, Any], *, deadline: float | None = None) -> dict[str, Any]:
         if not isinstance(values, dict) or set(values) != {"expected_source_sha", "expected_unity_sha"}:
             raise ValueError("ASHEN_INVALID_TOOL_ARGUMENTS")
-        source_root, source_sha, unity_sha, _ = self._config(values["expected_source_sha"],
-                                                              values["expected_unity_sha"])
-        # Read Git HEAD independently, not just a claimed revision from the caller.
-        source_head = subprocess.run(["git", "-C", str(source_root), "rev-parse", "HEAD"],
-                                     capture_output=True, check=False, timeout=12)
-        source_status = subprocess.run(["git", "-C", str(source_root), "status", "--porcelain"],
-                                       capture_output=True, check=False, timeout=12)
-        source_remote = subprocess.run(["git", "-C", str(source_root), "remote", "get-url", "origin"],
-                                       capture_output=True, check=False, timeout=12)
-        if (source_head.returncode or source_status.returncode or source_remote.returncode
-                or source_head.stdout.decode().strip() != source_sha
-                or source_status.stdout
-                or source_remote.stdout.decode().strip().rstrip("/").removesuffix(".git").lower() != REPO.lower()):
-            raise ValueError("ASHEN_SOURCE_READBACK_MISMATCH")
+        if deadline is None:
+            deadline = time.monotonic() + 40
+        _, source_sha, unity_sha, _ = self._config(values["expected_source_sha"],
+                                                values["expected_unity_sha"], deadline=deadline)
         config = "/var/lib/unityarpg/.local/share/unity-game-director/project.json"
         director = "/var/lib/unityarpg/.local/share/unity-game-director/scripts/director.py"
         proc = subprocess.run(["runuser", "-u", "unityarpg", "--", sys.executable,
                                director, "--config", config, "project_status"],
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              check=False, timeout=35)
+                              check=False, timeout=remaining_seconds(deadline, 35))
         if proc.returncode or len(proc.stdout) > 262144:
             raise RuntimeError("ASHEN_DIRECTOR_STATUS_FAILED")
         data = json.loads(proc.stdout.decode("utf-8", "strict"))
@@ -180,7 +272,8 @@ class AshenBrokerAdapter:
         def git_as_owner(*args):
             proc = subprocess.run(["runuser", "-u", "unityarpg", "--", "git",
                                    "-C", str(project_root), *args],
-                                  capture_output=True, check=False, timeout=15)
+                                  capture_output=True, check=False,
+                                  timeout=remaining_seconds(deadline, 15))
             if proc.returncode or len(proc.stdout) > 262144:
                 raise ValueError("ASHEN_GIT_READBACK_FAILED")
             return proc.stdout
@@ -200,8 +293,10 @@ class AshenBrokerAdapter:
         """Inspect pinned, checked-in external source metadata only."""
         if not isinstance(values, dict) or set(values) != {"expected_source_sha", "expected_unity_sha"}:
             raise ValueError("ASHEN_INVALID_TOOL_ARGUMENTS")
-        status = self.status(values)
-        root, source_sha, _, _ = self._config(values["expected_source_sha"], values["expected_unity_sha"])
+        deadline = time.monotonic() + 55
+        status = self.status(values, deadline=deadline)
+        root, source_sha, _, _ = self._config(values["expected_source_sha"], values["expected_unity_sha"],
+                                            deadline=deadline)
         catalog_bytes = (root / "Tools/Director/neural_hub/upstream_sources.json").read_bytes()
         catalog = json.loads(catalog_bytes.decode("utf-8", "strict"))
         entries = catalog.get("sources")
@@ -235,7 +330,9 @@ class AshenBrokerAdapter:
             "issues", "full_council"
         }:
             raise ValueError("ASHEN_INVALID_TOOL_ARGUMENTS")
-        root, _, _, _ = self._config(values["expected_source_sha"], values["expected_unity_sha"])
+        deadline = time.monotonic() + CONSULT_TIMEOUT_SECONDS
+        root, _, _, _ = self._config(values["expected_source_sha"], values["expected_unity_sha"],
+                                    deadline=deadline)
         catalog = json.loads((root / "Tools/Director/neural_catalog.json").read_text(encoding="utf-8"))
         if catalog.get("unity") != "6000.6.8f1":
             raise ValueError("ASHEN_UNITY_PIN_MISMATCH")
@@ -245,16 +342,17 @@ class AshenBrokerAdapter:
         before = self.status({
             "expected_source_sha": values["expected_source_sha"],
             "expected_unity_sha": values["expected_unity_sha"],
-        })
+        }, deadline=deadline)
         advisors = []
         snapshot_id = None
         digest = None
         for department in departments:
+            remaining_seconds(deadline, CONSULT_TIMEOUT_SECONDS)
             result = self.advice({
                 "expected_source_sha": values["expected_source_sha"],
                 "expected_unity_sha": values["expected_unity_sha"],
                 "department": department, "issues": values["issues"],
-            })
+            }, deadline=deadline)
             r = result["result"]
             if snapshot_id is not None and r["snapshotId"] != snapshot_id:
                 raise ValueError("ASHEN_COUNCIL_SNAPSHOT_DRIFT")
@@ -268,7 +366,7 @@ class AshenBrokerAdapter:
         after = self.status({
             "expected_source_sha": values["expected_source_sha"],
             "expected_unity_sha": values["expected_unity_sha"],
-        })
+        }, deadline=deadline)
         if before != after:
             raise ValueError("ASHEN_COUNCIL_GIT_STATUS_DRIFT")
         return {
