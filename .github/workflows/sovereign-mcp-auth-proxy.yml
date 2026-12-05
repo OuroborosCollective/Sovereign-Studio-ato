@@ -76,6 +76,7 @@ jobs:
           test "$(sha256sum "$out/server-baseline.mjs" | cut -d' ' -f1)" = 83b2248bab2387a1960c6c2ba1a11450d894662f0ae67155275a315dcf1fd1bc
           image_id="$(cat "$out/image-id.txt")"
           if docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+              --tmpfs /tmp:rw,noexec,nosuid,size=16m \
               --memory 256m --cpus 1 --pids-limit 64 \
               -v "$GITHUB_WORKSPACE/tools/sovereign-mcp-auth-proxy/test:/app/test:ro" \
               -v "$out/server-baseline.mjs:/app/src/server.mjs:ro" \
@@ -100,6 +101,7 @@ jobs:
           out="$RUNNER_TEMP/mcp-proxy-evidence"
           image_id="$(cat "$out/image-id.txt")"
           docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,size=16m \
             --memory 256m --cpus 1 --pids-limit 64 \
             -v "$GITHUB_WORKSPACE/tools/sovereign-mcp-auth-proxy/test:/app/test:ro" \
             "$image_id" sh -ec 'node --test test/*.test.mjs' \

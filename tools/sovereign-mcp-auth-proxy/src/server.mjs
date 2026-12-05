@@ -3,6 +3,7 @@ import { createAccessVerifier, challengeHeader, parseBearerAuthorization, assert
 import { createOAuthBridge } from "./oauthBridge.mjs";
 import { filterToolListResponse, isAllowedOrigin, methodRequiresAllowedTool,
   readBoundedUpstreamBody, upstreamHeaders, upstreamTimeoutMs } from "./mcpBoundary.mjs";
+import { CONTEXT_HEADER, PRIVATE_HEADER_PREFIX, createProxyContextSigner } from "./proxyContext.mjs";
 
 const MAX_BODY_BYTES = 1_048_576;
 const MAX_UPSTREAM_BODY_BYTES = 2_097_152;
@@ -46,6 +47,7 @@ export function loadConfig(environment = process.env) {
   };
   const requiredScope = get("MCP_REQUIRED_SCOPE");
   if (/\s/u.test(requiredScope)) throw new Error("MCP_REQUIRED_SCOPE must contain one scope token");
+  const optionalGrant = name => environment[name]?.trim() ? parseCsv(name) : new Set();
   const allowedOrigins = environment.MCP_ALLOWED_ORIGINS === undefined
     ? new Set([new URL(resourceUrl).origin]) : parseCsv("MCP_ALLOWED_ORIGINS");
   for (const origin of allowedOrigins) {
@@ -68,7 +70,11 @@ export function loadConfig(environment = process.env) {
     requiredScope,
     allowedSubjects: parseCsv("MCP_ALLOWED_SUBJECTS"),
     allowedTools: parseCsv("MCP_ALLOWED_TOOLS"),
+    allowedResources: optionalGrant("MCP_ALLOWED_RESOURCES"),
+    allowedResourceTemplates: optionalGrant("MCP_ALLOWED_RESOURCE_TEMPLATES"),
+    allowedPrompts: optionalGrant("MCP_ALLOWED_PROMPTS"),
     allowedOrigins,
+    proxyContextKeyFile: environment.MCP_PROXY_CONTEXT_KEY_FILE?.trim() || "",
   };
 }
 
@@ -105,11 +111,17 @@ function safeResponseHeaders(upstream) {
   return result;
 }
 
-async function forwardToBroker({ body, request, config, policy }) {
+async function forwardToBroker({ body, request, config, policy, forwardedHeaders, signedContext }) {
   // This bounds HTTP waiting, not the host broker's independently bounded work.
   // An HTTP abort must never be reported as proof of host/container cleanup.
   const abort = AbortSignal.timeout(upstreamTimeoutMs(policy));
-  const headers = upstreamHeaders(request.headers);
+  if (typeof signedContext !== "string" || !signedContext) throw new Error("proxy_context_unavailable");
+  const headers = { ...forwardedHeaders };
+  for (const name of Object.keys(headers)) {
+    const lower = name.toLowerCase();
+    if (lower.startsWith(CONTEXT_HEADER) || lower.startsWith(PRIVATE_HEADER_PREFIX)) delete headers[name];
+  }
+  headers[CONTEXT_HEADER] = signedContext;
   const upstream = await fetch(config.upstreamUrl, {
     method: request.method, headers, body, signal: abort, redirect: "manual",
   });
@@ -117,7 +129,7 @@ async function forwardToBroker({ body, request, config, policy }) {
   return { upstream, responseBody };
 }
 
-export function createServer(config, { verifyAccessToken, forward = forwardToBroker, oauthBridge } = {}) {
+export function createServer(config, { verifyAccessToken, forward = forwardToBroker, oauthBridge, proxyContextSigner } = {}) {
   const verify = verifyAccessToken || createAccessVerifier({
     issuer: config.issuer,
     jwksUrl: config.jwksUrl,
@@ -127,6 +139,7 @@ export function createServer(config, { verifyAccessToken, forward = forwardToBro
   });
   const challenge = challengeHeader(config.resourceMetadataUrl, config.requiredScope);
   const allowedOrigins = config.allowedOrigins ?? new Set([new URL(config.resourceUrl).origin]);
+  const signContext = proxyContextSigner ?? createProxyContextSigner(config);
 
   return http.createServer(async (request, response) => {
     const url = new URL(request.url || "/", config.resourceUrl);
@@ -159,6 +172,11 @@ export function createServer(config, { verifyAccessToken, forward = forwardToBro
     if (!access.ok) {
       return json(response, 401, { error: "unauthorized" }, { "www-authenticate": challenge });
     }
+    // The existing private tunnel has its own server-held credential and grant.
+    // Public OAuth callers cannot carry that distinct admission into this path.
+    if (Object.keys(request.headers).some(name => name.toLowerCase().startsWith(PRIVATE_HEADER_PREFIX))) {
+      return json(response, 403, { error: "private_credential_not_allowed" });
+    }
 
     let body;
     try {
@@ -175,8 +193,18 @@ export function createServer(config, { verifyAccessToken, forward = forwardToBro
       return json(response, policy.status, { error: policy.code });
     }
 
+    const forwardedHeaders = upstreamHeaders(request.headers);
+    let signedContext;
     try {
-      const result = await forward({ body, request, config, subject: access.subject, policy });
+      signedContext = signContext({ access, body, headers: forwardedHeaders });
+      if (typeof signedContext !== "string" || !signedContext) throw new Error("invalid_proxy_context");
+    } catch {
+      return json(response, 503, { error: "proxy_context_unavailable" });
+    }
+
+    try {
+      const result = await forward({ body, request, config, subject: access.subject, policy,
+        forwardedHeaders, signedContext });
       const contentType = result.upstream.headers.get("content-type") || "application/json";
       let responseBody = result.responseBody;
       if (policy.method === "tools/list") {

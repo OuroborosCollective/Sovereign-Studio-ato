@@ -39,26 +39,31 @@ fixtures. The workflow preserves original failure output, successful candidate
 output, source and image identities, and an image archive with SHA-256 evidence.
 It neither deploys the proxy nor certifies the real owner's FusionAuth session.
 
-## Current integration boundaries
+## Authenticated upstream context
 
-Observed on 2026-12-05 for ARPG issue #94:
+FusionAuth remains the public caller's authentication owner. After its existing
+verification and allowlist checks, the proxy signs a short-lived request context
+containing the verified subject, issuer/resource, explicit catalog grant, exact
+body and forwarded MCP-header digests. The canonical MCP server resolves that
+context against its protected policy before exposing schemas or executing tools.
+An absent/unreadable signing key fails protected calls closed; public OAuth
+metadata remains available. Caller-supplied contexts are replaced.
 
-- Public DNS reaches the Hostinger CDN; both required OAuth metadata URLs return
- 404. The existing VPS origin, reached with the same HTTPS hostname and valid
- TLS through a local address override, returns200 and the expected resource and
- issuer. The origin result does not verify public ingress.
-- Both existing proxy containers have the same original image and route, and
- their allowlist contains only `mcp_control_plane_status`. No Ashen permission
- was silently added to the running services.
-- The broker's configured Unity revision differs from the canonical Director's
- current worktree. The exact configured call rejects with
- `ASHEN_UNITY_REVISION_MISMATCH`; the active worktree and ref were preserved.
-- The running Sovereign MCP1.30.0 endpoint supports legacy versions through
- `2025-11-25`. It rejects modern `2026-07-28` and currently ignores an arbitrary
- list cursor. Correct proxy forwarding does not itself implement the upstream
- server's modern protocol or cursor admission contract.
-- The original owner logbook is presently inaccessible through its stored
- document identity. Its pending writeback is recorded in the ARPG handoff.
+The existing private tunnel and local control-plane probes use a separate
+protected credential and a server-resolved fixed private principal. That secret
+never belongs to the public proxy. Public proxy-key possession must not confer
+private-owner authority. Requests attempting the private-header prefix are
+denied by the public proxy, and the server rejects ambiguous mixed admissions.
+
+`src/probeUpstream.mjs` is an explicit initialize-only control-plane probe with
+an empty catalog grant. Its identity must be separately authorized by the
+protected server policy. It is not a FusionAuth user and cannot establish the
+owner's real authenticated acceptance sequence. An old upstream that ignores
+contexts and returns private instructions does not pass this probe.
+
+Detailed deployed topology, current credential/configuration observations and
+operator logs remain in the private handoff. This public directory records
+source contracts, captured source provenance and CI verification only.
 
 ## Promotion contract
 

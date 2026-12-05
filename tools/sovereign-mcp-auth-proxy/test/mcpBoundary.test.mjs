@@ -36,13 +36,16 @@ test("origin admission accepts only absent or exact configured HTTPS origins", (
 test("standard and unknown mirrored headers stay unchanged and never forward authorization", () => {
   const headers = upstreamHeaders({ "mcp-method": "tools/call", "mcp-name": "=?base64?YQ==?=",
     "mcp-param-unknown": "", "mcp-param-nested": "=?base64?IHBhZGRlZCA=?=",
-    "mcp-protocol-version": "2026-07-28", authorization: "external-test-value", cookie: "test-only-cookie" });
+    "mcp-protocol-version": "2026-07-28", authorization: "external-test-value", cookie: "test-only-cookie",
+    "x-sovereign-mcp-private-credential": "caller-forged-private", "X-Sovereign-MCP-Private-Future": "caller-forged" });
   assert.equal(headers["mcp-method"], "tools/call");
   assert.equal(headers["mcp-name"], "=?base64?YQ==?=");
   assert.equal(headers["mcp-param-unknown"], "");
   assert.equal(headers["mcp-param-nested"], "=?base64?IHBhZGRlZCA=?=");
   assert.equal(headers.authorization, undefined);
   assert.equal(headers.cookie, undefined);
+  assert.equal(headers["x-sovereign-mcp-private-credential"], undefined);
+  assert.equal(headers["x-sovereign-mcp-private-future"], undefined);
   assert.equal(upstreamHeaders({})["mcp-method"], undefined);
 });
 

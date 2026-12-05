@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import test from "node:test";
 import { createServer } from "../src/server.mjs";
+import { testContextSigner } from "./support/context.mjs";
 
 const config = {
   listenHost: "127.0.0.1",
@@ -18,7 +19,7 @@ const config = {
 };
 
 async function withServer(options, run) {
-  const server = createServer(config, options);
+  const server = createServer(config, { proxyContextSigner: testContextSigner(config), ...options });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
   try {

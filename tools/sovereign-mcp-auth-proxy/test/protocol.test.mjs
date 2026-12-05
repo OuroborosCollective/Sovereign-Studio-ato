@@ -2,9 +2,12 @@
  * JWT/PKCE verification remains covered separately. No production-runtime claim.
  */
 import assert from "node:assert/strict";
+import { createHash, createHmac } from "node:crypto";
 import http from "node:http";
 import test from "node:test";
 import { createServer } from "../src/server.mjs";
+import { testContextSigner } from "./support/context.mjs";
+import { canonicalMcpHeaders, CONTEXT_HEADER, CONTEXT_VERSION, PRIVATE_HEADER_PREFIX } from "../src/proxyContext.mjs";
 
 const config = {
   resourceUrl: "https://arelogic.space/mcp",
@@ -39,9 +42,13 @@ async function withProxy(reply, run, options = {}) {
     response.end(typeof result.body === "string" ? result.body : JSON.stringify(result.body));
   });
   await new Promise(resolve => upstream.listen(0, "127.0.0.1", resolve));
-  const proxy = createServer({ ...config, ...options.config,
+  const proxyConfig = { ...config, ...options.config,
     upstreamUrl: `http://127.0.0.1:${upstream.address().port}/mcp`,
-  }, { verifyAccessToken: options.verify ?? (async () => ({ ok: true, subject: "test-owner" })) });
+  };
+  const proxy = createServer(proxyConfig, {
+    verifyAccessToken: options.verify ?? (async () => ({ ok: true, subject: "test-owner" })),
+    proxyContextSigner: options.signer === null ? undefined : options.signer ?? testContextSigner(proxyConfig),
+  });
   await new Promise(resolve => proxy.listen(0, "127.0.0.1", resolve));
   try {
     await run(`http://127.0.0.1:${proxy.address().port}/mcp`, received);
@@ -272,4 +279,75 @@ test("protected discovery is checked again on every page and denial reveals no s
     }
     assert.equal(received.length, 1);
   }, { verify: async () => ({ ok: valid, subject: valid ? "test-owner" : undefined }) });
+});
+
+test("only a fresh signed verified-principal context reaches the broker, never caller context headers", async () => {
+  await withProxy(() => ({ body: list([allowed]) }), async (url, received) => {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const response = await post(url, "tools/list", {}, {
+        [CONTEXT_HEADER]: "caller-forged-owner-grant", [`${CONTEXT_HEADER}-extra`]: "caller-forged",
+        "mcp-protocol-version": "2025-11-25", "mcp-param-future": "preserve-me==",
+      });
+      assert.equal(response.status, 200);
+      await response.text();
+    }
+    const identifiers = [];
+    for (const observed of received) {
+      const [encoded, signature] = observed.headers[CONTEXT_HEADER].split(".");
+      const payload = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+      const syntheticKey = Uint8Array.from({ length: 32 }, (_, index) => index);
+      assert.equal(signature, createHmac("sha256", syntheticKey)
+        .update(`${CONTEXT_VERSION}.${encoded}`, "ascii").digest("base64url"));
+      assert.equal(payload.sub, "test-owner");
+      assert.equal(payload.iss, config.issuer);
+      assert.equal(payload.aud, config.resourceUrl);
+      assert.equal(payload.kind, "proxy");
+      assert.deepEqual(payload.grant, { tools: [allowed.name], resources: [], resourceTemplates: [], prompts: [] });
+      assert.equal(payload.body_sha256, createHash("sha256").update(observed.body).digest("hex"));
+      assert.equal(payload.headers_sha256, createHash("sha256").update(canonicalMcpHeaders(observed.headers)).digest("hex"));
+      assert.equal(payload.exp - payload.iat, 30);
+      identifiers.push(payload.jti);
+      assert.equal(observed.headers[`${CONTEXT_HEADER}-extra`], undefined);
+      assert.equal(observed.headers.authorization, undefined);
+    }
+    assert.notEqual(identifiers[0], identifiers[1]);
+  });
+});
+
+test("missing signing key blocks protected forwarding while public OAuth discovery remains available", async () => {
+  await withProxy(() => ({ body: list([allowed]) }), async (url, received) => {
+    const metadata = new URL(url);
+    metadata.pathname = "/.well-known/oauth-protected-resource/mcp";
+    const discovery = await fetch(metadata);
+    assert.equal(discovery.status, 200);
+    assert.equal((await discovery.json()).resource, config.resourceUrl);
+    for (const method of ["initialize", "tools/list"]) {
+      const response = await post(url, method);
+      assert.equal(response.status, 503);
+      assert.deepEqual(await response.json(), { error: "proxy_context_unavailable" });
+    }
+    assert.equal(received.length, 0);
+  }, { signer: null });
+});
+
+test("a caller-provided context never bypasses FusionAuth rejection", async () => {
+  await withProxy(() => ({ body: list([allowed, forbidden]) }), async (url, received) => {
+    const response = await post(url, "tools/list", {}, { [CONTEXT_HEADER]: "caller-forged-owner-grant" });
+    assert.equal(response.status, 401);
+    assert.deepEqual(await response.json(), { error: "unauthorized" });
+    assert.equal(received.length, 0);
+  }, { verify: async () => ({ ok: false, reason: "verification_failed" }) });
+});
+
+test("public OAuth ingress denies private transport credentials and all reserved private-header variants", async () => {
+  await withProxy(() => ({ body: list([allowed, forbidden]) }), async (url, received) => {
+    for (const name of [`${PRIVATE_HEADER_PREFIX}credential`, `${PRIVATE_HEADER_PREFIX}future`, "X-Sovereign-MCP-Private-Credential"]) {
+      const response = await post(url, "tools/list", {}, {
+        [name]: "explicit-invalid-private-credential", [CONTEXT_HEADER]: "caller-forged-context",
+      });
+      assert.equal(response.status, 403);
+      assert.deepEqual(await response.json(), { error: "private_credential_not_allowed" });
+    }
+    assert.equal(received.length, 0);
+  });
 });
