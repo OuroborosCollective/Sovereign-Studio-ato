@@ -61,7 +61,7 @@ test("the actual initialize-only probe signs its fixed service identity and empt
 test("probe rejects wrong protocol identity, malformed replies, errors and redirect destinations", async () => {
   const wrongVersion = initialize(); wrongVersion.result.protocolVersion = "invented";
   const wrongServer = initialize(); wrongServer.result.serverInfo.name = "unrelated test double";
-  const ownerCapabilities = initialize(); ownerCapabilities.result.capabilities.tools = {};
+  const ownerCapabilities = initialize(); ownerCapabilities.result.capabilities.resources = {};
   const ownerInstructions = initialize(); ownerInstructions.result.instructions = "private owner instructions";
   for (const body of [wrongVersion, wrongServer, {}, { ...initialize(), id: 2 },
     { ...initialize(), error: { code: -1 } }, { ...initialize(), method: "initialize" },
@@ -96,5 +96,31 @@ test("probe configuration accepts only the configured canonical resource and ups
     { MCP_UPSTREAM_URL: "https://upstream.invalid/mcp?other=route" }, { MCP_UPSTREAM_URL: "file:///mcp" },
     { MCP_UPSTREAM_URL: "http://user:credential@upstream.invalid/mcp" }, { MCP_RESOURCE_URL: "https://resource.invalid/other" }]) {
     assert.throws(() => loadProbeConfig({ ...environment, ...change }), /proxy_upstream_probe_failed/u);
+  }
+});
+
+test("tools capability declaration is safe only when the empty grant exposes no tools", async () => {
+  for (const exposure of [[], [{ name: "private_tool" }]]) {
+    await withUpstream(observed => {
+      const request = JSON.parse(observed.body);
+      if (request.method === "initialize") {
+        const body = initialize(); body.result.capabilities.tools = {};
+        return { body };
+      }
+      assert.equal(request.method, "tools/list");
+      return { body: { jsonrpc: "2.0", id: request.id, result: { tools: exposure } } };
+    }, async (config, requests, syntheticKey) => {
+      if (exposure.length) await assert.rejects(probeUpstream(config), /proxy_upstream_probe_failed/u);
+      else assert.equal((await probeUpstream(config)).ok, true);
+      assert.equal(requests.length, 2);
+      const [encoded, signature] = requests[1].headers[CONTEXT_HEADER].split(".");
+      assert.equal(signature, createHmac("sha256", syntheticKey)
+        .update(`${CONTEXT_VERSION}.${encoded}`, "ascii").digest("base64url"));
+      const payload = JSON.parse(Buffer.from(encoded, "base64url"));
+      assert.deepEqual(payload.grant, { tools: [], resources: [], resourceTemplates: [], prompts: [] });
+      assert.equal(payload.sub, HEALTH_SUBJECT);
+      assert.equal(payload.body_sha256, createHash("sha256").update(requests[1].body).digest("hex"));
+      assert.equal(payload.headers_sha256, createHash("sha256").update(canonicalMcpHeaders(requests[1].headers)).digest("hex"));
+    });
   }
 });

@@ -19,6 +19,7 @@ async function withBridge(run) {
     fusionAuthorizeUrl: `${fusionIssuer}/oauth2/authorize`,
     fusionTokenUrl: `${fusionIssuer}/oauth2/token`,
     resourceUrl,
+    requiredScope: "sovereign:mcp:use",
     fusionClientId: "fusion-mcp-application-id",
     ...keys,
   }, {
@@ -153,5 +154,71 @@ test("akzeptiert den ChatGPT-Refresh ohne erneut gesendete Resource- und Scope-F
     assert.equal(forwardedForms[0].get("grant_type"), "refresh_token");
     assert.equal(forwardedForms[0].get("refresh_token"), "opaque-refresh-token");
     assert.equal(forwardedForms[0].get("resource"), null);
+    assert.equal(forwardedForms[0].has("scope"), false);
+    const restricted = await fetch(`${base}/oauth/token`, {
+      method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "refresh_token", client_id: clientId,
+        refresh_token: "opaque-refresh-token", scope: "openid" }),
+    });
+    assert.equal(restricted.status, 200);
+    await restricted.json();
+    assert.equal(forwardedForms[1].get("scope"), "openid");
+  });
+});
+
+test("advertises and accepts the configured MCP scope and rejects unknown scopes", async () => {
+  await withBridge(async base => {
+    const metadata = await fetch(`${base}/.well-known/oauth-authorization-server`);
+    const supported = (await metadata.json()).scopes_supported;
+    assert.deepEqual(new Set(supported), new Set(["openid", "profile", "email", "offline_access", "sovereign:mcp:use"]));
+    const registration = await fetch(`${base}/oauth/register`, { method: "POST",
+      body: JSON.stringify({ redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
+        token_endpoint_auth_method: "none" }) });
+    const { client_id } = await registration.json();
+    const authorize = new URL(`${base}/oauth/authorize`);
+    authorize.search = new URLSearchParams({ response_type: "code", client_id,
+      redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect", resource: resourceUrl,
+      code_challenge: "a".repeat(43), code_challenge_method: "S256", state: "client-state",
+      scope: "openid sovereign:mcp:use" });
+    const accepted = await fetch(authorize, { redirect: "manual" });
+    assert.equal(accepted.status, 302);
+    assert.ok(new URL(accepted.headers.get("location")).searchParams.get("scope").split(" ").includes("sovereign:mcp:use"));
+    authorize.searchParams.set("scope", "sovereign:mcp:use");
+    assert.equal((await fetch(authorize, { redirect: "manual" })).status, 302);
+    authorize.searchParams.set("scope", "openid arbitrary:admin");
+    assert.equal((await fetch(authorize, { redirect: "manual" })).status, 400);
+  });
+});
+
+test("valid OAuth error callbacks restore client state only at the registered redirect", async () => {
+  await withBridge(async base => {
+    const registration = await fetch(`${base}/oauth/register`, { method: "POST",
+      body: JSON.stringify({ redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
+        token_endpoint_auth_method: "none" }) });
+    const { client_id } = await registration.json();
+    const authorize = new URL(`${base}/oauth/authorize`);
+    authorize.search = new URLSearchParams({ response_type: "code", client_id,
+      redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect", resource: resourceUrl,
+      code_challenge: "a".repeat(43), code_challenge_method: "S256", scope: "openid", state: "client-state" });
+    const auth = await fetch(authorize, { redirect: "manual" });
+    assert.equal(auth.status, 302);
+    const encryptedState = new URL(auth.headers.get("location")).searchParams.get("state");
+    const callback = new URL(`${base}/oauth/fusionauth-callback`);
+    callback.search = new URLSearchParams({ error: "access_denied", iss: fusionIssuer, state: encryptedState });
+    const accepted = await fetch(callback, { redirect: "manual" });
+    assert.equal(accepted.status, 302);
+    const target = new URL(accepted.headers.get("location"));
+    assert.equal(target.origin + target.pathname, "https://chatgpt.com/connector_platform_oauth_redirect");
+    assert.equal(target.searchParams.get("error"), "access_denied");
+    assert.equal(target.searchParams.get("state"), "client-state");
+    assert.equal(target.searchParams.get("iss"), bridgeIssuer);
+    assert.equal(target.searchParams.has("code"), false);
+    for (const [field, value] of [["state", "invalid"], ["iss", "https://wrong.example"], ["code", "ambiguous"]]) {
+      const bad = new URL(callback);
+      bad.searchParams.set(field, value);
+      const rejected = await fetch(bad, { redirect: "manual" });
+      assert.equal(rejected.status, 400);
+      assert.equal(rejected.headers.get("location"), null);
+    }
   });
 });

@@ -178,3 +178,28 @@ test("valid access is forwarded with a context that cannot outlive its token", {
     assert.equal(forwarded, 1);
   });
 });
+
+test("invalid request targets receive 400 without token verification", { timeout: 5000 }, async () => {
+  let verified = 0;
+  await withServer({
+    verifyAccessToken: async () => { verified += 1; return { ok: false }; },
+  }, async base => {
+    const result = await new Promise((resolve, reject) => {
+      const url = new URL(base);
+      const request = http.request({ hostname: url.hostname, port: url.port,
+        path: "http://[", method: "POST" }, response => {
+        const chunks = [];
+        response.on("data", chunk => chunks.push(chunk));
+        response.on("end", () => resolve({ status: response.statusCode,
+          body: Buffer.concat(chunks).toString("utf8") }));
+        response.on("error", reject);
+      });
+      request.on("error", reject);
+      request.setTimeout(1500, () => request.destroy(new Error("invalid target was not answered")));
+      request.end();
+    });
+    assert.equal(result.status, 400);
+    assert.deepEqual(JSON.parse(result.body), { error: "invalid_request_target" });
+    assert.equal(verified, 0);
+  });
+});

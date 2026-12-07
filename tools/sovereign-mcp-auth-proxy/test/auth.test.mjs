@@ -67,7 +67,10 @@ test("akzeptiert ausschließlich signierte Tokens mit exaktem Owner, Audience un
 
 test("akzeptiert nur einen syntaktisch eindeutigen Bearer-Header", () => {
   assert.equal(parseBearerAuthorization("Bearer one.two_three-~"), "one.two_three-~");
-  assert.equal(parseBearerAuthorization("bearer one.two"), null);
+  assert.equal(parseBearerAuthorization("bearer one.Two"), "one.Two");
+  assert.equal(parseBearerAuthorization("bEaReR one.Two_three-~"), "one.Two_three-~");
+  assert.equal(parseBearerAuthorization("Bearer one.two, Bearer three.four"), null);
+  assert.equal(parseBearerAuthorization("Bearer one.two three.four"), null);
   assert.equal(parseBearerAuthorization("Basic value"), null);
   assert.equal(parseBearerAuthorization(undefined), null);
 });
