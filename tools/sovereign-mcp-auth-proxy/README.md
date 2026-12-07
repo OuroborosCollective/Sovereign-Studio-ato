@@ -66,9 +66,10 @@ never belongs to the public proxy. Public proxy-key possession must not confer
 private-owner authority. Requests attempting the private-header prefix are
 denied by the public proxy, and the server rejects ambiguous mixed admissions.
 
-`src/probeUpstream.mjs` is an explicit initialize-only control-plane probe with
-an empty catalog grant. Its identity must be separately authorized by the
-protected server policy. It is not a FusionAuth user and cannot establish the
+`src/probeUpstream.mjs` initializes with an empty catalog grant. If the upstream
+advertises tools, the probe sends a separately signed `tools/list` request and
+requires an empty result without a continuation. Its identity must be separately
+authorized by the protected server policy. It is not a FusionAuth user and cannot establish the
 owner's real authenticated acceptance sequence. An old upstream that ignores
 contexts and returns private instructions does not pass this probe.
 

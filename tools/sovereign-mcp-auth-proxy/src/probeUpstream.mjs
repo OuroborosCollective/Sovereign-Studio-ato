@@ -1,4 +1,4 @@
-/** Existing proxy routing probe: initialize only, never an OAuth user identity. */
+/** Existing proxy routing probe: initialize and check any advertised tool catalog. */
 import { pathToFileURL } from "node:url";
 import { readBoundedUpstreamBody } from "./mcpBoundary.mjs";
 import { CONTEXT_HEADER, readProtectedContextKey, signProxyContext } from "./proxyContext.mjs";
@@ -58,10 +58,19 @@ export async function probeUpstream(config) {
         subject: HEALTH_SUBJECT, grant: { tools: [], resources: [], resourceTemplates: [], prompts: [] },
         body: listBody, headers: listHeaders }, readProtectedContextKey(config.keyFile));
       const listResponse = await fetch(config.upstreamUrl, { method: "POST", headers: listHeaders, body: listBody, redirect: "manual", signal: AbortSignal.timeout(8_000) });
-      if (listResponse.status !== 200 || listResponse.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() !== "application/json") fail();
+      if (listResponse.status !== 200 || listResponse.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() !== "application/json") {
+        await listResponse.body?.cancel();
+        fail();
+      }
       const listBytes = await readBoundedUpstreamBody(listResponse, 65_536);
       const listMessage = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(listBytes));
-      if (listMessage?.jsonrpc !== "2.0" || listMessage.id !== 2 || !Array.isArray(listMessage.result?.tools) || listMessage.result.tools.length !== 0) fail();
+      const catalog = listMessage?.result;
+      if (listMessage?.jsonrpc !== "2.0" || listMessage.id !== 2
+          || ["error", "method", "params"].some(name => Object.hasOwn(listMessage, name))
+          || !Array.isArray(catalog?.tools) || catalog.tools.length !== 0
+          || (catalog.nextCursor !== undefined && catalog.nextCursor !== null)
+          || (catalog.resultType !== undefined && catalog.resultType !== "complete")
+          || ["instructions", "resources", "resourceTemplates", "prompts"].some(name => Object.hasOwn(catalog, name))) fail();
     }
     return { ok: true, protocol_version: VERSION, server_name: SERVER_NAME };
   } catch {

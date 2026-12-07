@@ -173,9 +173,11 @@ export function createServer(config, { verifyAccessToken, forward = forwardToBro
     }
 
     const token = parseBearerAuthorization(request.headers.authorization);
+    const unauthorized = () => json(response, 401, { error: "unauthorized" }, { "www-authenticate": challenge });
     const access = await verify(token);
-    if (!access.ok) {
-      return json(response, 401, { error: "unauthorized" }, { "www-authenticate": challenge });
+    if (!access.ok || !Number.isSafeInteger(access.expiresAt)
+        || access.expiresAt <= Math.floor(Date.now() / 1000)) {
+      return unauthorized();
     }
     // The existing private tunnel has its own server-held credential and grant.
     // Public OAuth callers cannot carry that distinct admission into this path.
@@ -199,16 +201,25 @@ export function createServer(config, { verifyAccessToken, forward = forwardToBro
     }
 
     const forwardedHeaders = upstreamHeaders(request.headers);
+    // Body intake can outlast the original authorization decision.
+    const refreshed = await verify(token);
+    if (!refreshed.ok || refreshed.subject !== access.subject || refreshed.expiresAt !== access.expiresAt
+        || !config.allowedSubjects.has(refreshed.subject) || refreshed.expiresAt <= Math.floor(Date.now() / 1000)) {
+      return unauthorized();
+    }
     let signedContext;
     try {
-      signedContext = signContext({ access, body, headers: forwardedHeaders });
+      signedContext = signContext({ access: refreshed, body, headers: forwardedHeaders });
       if (typeof signedContext !== "string" || !signedContext) throw new Error("invalid_proxy_context");
-    } catch {
+    } catch (error) {
+      if (error?.message === "CONTEXT_ACCESS_EXPIRED" || error?.message === "CONTEXT_UNVERIFIED_IDENTITY") {
+        return unauthorized();
+      }
       return json(response, 503, { error: "proxy_context_unavailable" });
     }
 
     try {
-      const result = await forward({ body, request, config, subject: access.subject, policy,
+      const result = await forward({ body, request, config, subject: refreshed.subject, policy,
         forwardedHeaders, signedContext });
       const contentType = result.upstream.headers.get("content-type") || "application/json";
       let responseBody = result.responseBody;

@@ -36,7 +36,7 @@ async function withUpstream(reply, run) {
   }
 }
 
-test("the actual initialize-only probe signs its fixed service identity and empty catalogs", async () => {
+test("the probe signs its fixed service identity and empty grant, and stops when tools are not advertised", async () => {
   await withUpstream(() => ({ body: initialize() }), async (config, requests, syntheticKey) => {
     assert.deepEqual(await probeUpstream(config), { ok: true, protocol_version: "2025-11-25",
       server_name: "Sovereign ChatGPT Operator" });
@@ -99,8 +99,14 @@ test("probe configuration accepts only the configured canonical resource and ups
   }
 });
 
-test("tools capability declaration is safe only when the empty grant exposes no tools", async () => {
-  for (const exposure of [[], [{ name: "private_tool" }]]) {
+test("tools capability declaration requires a complete, empty catalog", async () => {
+  for (const [catalog, error, accepted] of [
+    [{ tools: [] }, undefined, true],
+    [{ tools: [{ name: "private_tool" }] }],
+    [{ tools: [], nextCursor: "another-page" }],
+    [{ tools: [], resultType: "partial" }],
+    [{ tools: [] }, { code: -32603, message: "upstream error" }],
+  ]) {
     await withUpstream(observed => {
       const request = JSON.parse(observed.body);
       if (request.method === "initialize") {
@@ -108,9 +114,9 @@ test("tools capability declaration is safe only when the empty grant exposes no 
         return { body };
       }
       assert.equal(request.method, "tools/list");
-      return { body: { jsonrpc: "2.0", id: request.id, result: { tools: exposure } } };
+      return { body: { jsonrpc: "2.0", id: request.id, result: catalog, ...(error && { error }) } };
     }, async (config, requests, syntheticKey) => {
-      if (exposure.length) await assert.rejects(probeUpstream(config), /proxy_upstream_probe_failed/u);
+      if (!accepted) await assert.rejects(probeUpstream(config), /proxy_upstream_probe_failed/u);
       else assert.equal((await probeUpstream(config)).ok, true);
       assert.equal(requests.length, 2);
       const [encoded, signature] = requests[1].headers[CONTEXT_HEADER].split(".");
