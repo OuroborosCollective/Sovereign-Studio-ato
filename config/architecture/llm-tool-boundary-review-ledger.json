@@ -1,7 +1,7 @@
 {
   "schemaVersion": "sovereign.llm-tool-boundary-review-ledger.v1",
   "detector": "tools/sovereign-chatgpt-mcp/llm_boundary_contract.py",
-  "sourceRevision": "104ada1f7a147634017719a7ddca5bbb1f75f718",
+  "sourceRevision": "a92a845cba6ea96e73035350c07f0dcb8f0cae8e",
   "rawCandidateCount": 105,
   "canonicalCandidateCount": 82,
   "entries": [
@@ -993,7 +993,7 @@
       "symbol": "_patchmon_revision_from_payload",
       "line": 2190,
       "patternFamily": "python_keyword_intent",
-      "fileSha256": "115c861f0bf04431b9809ee3f225066f3afb281a5f699738968b9e2ac4b44a80",
+      "fileSha256": "8ff13990f4be198dae28fa2429cec8844bdc9c780b246ac2f41420061657638b",
       "anchorSha256": "89d6ce923bec8929a1cc3e2eab5011cafb2dd1164ae34ea15f09c2615b60e43a",
       "reopenOnChange": true,
       "candidateId": "llm-boundary:808f86be7a71bdd3ea76c75b",
@@ -1006,7 +1006,7 @@
       "symbol": "_patchmon_revision_binding",
       "line": 2228,
       "patternFamily": "javascript_keyword_intent",
-      "fileSha256": "115c861f0bf04431b9809ee3f225066f3afb281a5f699738968b9e2ac4b44a80",
+      "fileSha256": "8ff13990f4be198dae28fa2429cec8844bdc9c780b246ac2f41420061657638b",
       "anchorSha256": "a443b2f0083390465b24f733ff09571e7981e7d5b370e40802c10f76943a914a",
       "reopenOnChange": true,
       "candidateId": "llm-boundary:38e485ce3e531cb4eb15a017",
@@ -1118,5 +1118,5 @@
       "rationale": "android_ui_surface_map scans repository, workflow, artifact, commit or diagnostic evidence for review; its text matching does not route user intent or authorize execution."
     }
   ],
-  "ledgerSha256": "35d821ebed6991fc23956d2114042845f42485cd56c59983a5fd5a788e99426a"
+  "ledgerSha256": "14847cfe27cc39462158c60b1b9307c21c00d897c0b47d3f5986fc592ea594c9"
 }
