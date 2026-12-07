@@ -35,6 +35,13 @@ image source files and compares them before execution. The same HTTP regression
 file is first run against the captured original server bytes to preserve a
 causal failing baseline, then the complete candidate suite must pass.
 
+CI reads the baseline from capture squash commit `04f066bca58480463aca76e60d3d28308548a7f1`,
+which is retained in `main` history and contains the same proxy tree as the
+original capture commit recorded in `SOURCE_CAPTURE.json`. Keep this commit in
+`main` history. Future squash or rebase merges retain it as an ancestor of
+`main`, even when the original capture branch is deleted. CI checks the
+captured server's SHA-256 before running the regressions.
+
 The authentication and upstream services in these tests are explicitly test
 fixtures. The workflow preserves original failure output, successful candidate
 output, source and image identities, and an image archive with SHA-256 evidence.

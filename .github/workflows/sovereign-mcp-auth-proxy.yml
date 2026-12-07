@@ -17,7 +17,8 @@ concurrency:
 
 env:
   SOURCE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
-  CAPTURED_BASELINE: 6b2b55fbf76f506914a6d30e94bffc4552384a82
+  # Retained in main's history; this squash commit contains the exact captured proxy tree.
+  CAPTURED_BASELINE: 04f066bca58480463aca76e60d3d28308548a7f1
 
 jobs:
   verify-proxy:
