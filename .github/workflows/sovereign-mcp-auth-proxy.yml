@@ -1,10 +1,6 @@
 name: Sovereign MCP Auth Proxy
 
 on:
-  pull_request:
-    paths:
-      - 'tools/sovereign-mcp-auth-proxy/**'
-      - '.github/workflows/sovereign-mcp-auth-proxy.yml'
   push:
     branches: [main]
     paths:

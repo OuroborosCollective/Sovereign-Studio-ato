@@ -69,6 +69,6 @@ export function createAccessVerifier({ issuer, jwksUrl, audience, requiredScope,
 
 export function parseBearerAuthorization(header) {
   if (typeof header !== "string") return null;
-  const match = /^Bearer ([A-Za-z0-9._~-]+)$/u.exec(header.trim());
+  const match = /^Bearer ([A-Za-z0-9._~-]+)$/iu.exec(header.trim());
   return match ? match[1] : null;
 }

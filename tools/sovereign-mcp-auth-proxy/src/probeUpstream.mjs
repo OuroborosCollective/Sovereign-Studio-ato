@@ -49,8 +49,20 @@ export async function probeUpstream(config) {
         || message.result?.protocolVersion !== VERSION || message.result?.serverInfo?.name !== SERVER_NAME
         || capabilities === null || typeof capabilities !== "object" || Array.isArray(capabilities)
         || Object.hasOwn(message.result, "instructions")
-        || ["tools", "resources", "prompts"].some(name => Object.hasOwn(capabilities, name))
+        || ["resources", "prompts"].some(name => Object.hasOwn(capabilities, name))
         || ["tools", "resources", "resourceTemplates", "prompts"].some(name => Object.hasOwn(message.result, name))) fail();
+    if (Object.hasOwn(capabilities, "tools")) {
+      const listBody = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }));
+      const listHeaders = { "content-type": "application/json", accept: "application/json", "mcp-protocol-version": VERSION };
+      listHeaders[CONTEXT_HEADER] = signProxyContext({ issuer: HEALTH_ISSUER, resource: config.resourceUrl,
+        subject: HEALTH_SUBJECT, grant: { tools: [], resources: [], resourceTemplates: [], prompts: [] },
+        body: listBody, headers: listHeaders }, readProtectedContextKey(config.keyFile));
+      const listResponse = await fetch(config.upstreamUrl, { method: "POST", headers: listHeaders, body: listBody, redirect: "manual", signal: AbortSignal.timeout(8_000) });
+      if (listResponse.status !== 200 || listResponse.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() !== "application/json") fail();
+      const listBytes = await readBoundedUpstreamBody(listResponse, 65_536);
+      const listMessage = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(listBytes));
+      if (listMessage?.jsonrpc !== "2.0" || listMessage.id !== 2 || !Array.isArray(listMessage.result?.tools) || listMessage.result.tools.length !== 0) fail();
+    }
     return { ok: true, protocol_version: VERSION, server_name: SERVER_NAME };
   } catch {
     fail();

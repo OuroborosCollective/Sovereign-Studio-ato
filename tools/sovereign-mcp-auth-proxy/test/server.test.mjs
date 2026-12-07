@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import test from "node:test";
 import { createServer } from "../src/server.mjs";
+import { testContextSigner } from "./support/context.mjs";
 
 const config = {
   listenHost: "127.0.0.1",
@@ -18,7 +19,7 @@ const config = {
 };
 
 async function withServer(options, run) {
-  const server = createServer(config, options);
+  const server = createServer(config, { proxyContextSigner: testContextSigner(config), ...options });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
   try {
@@ -69,7 +70,7 @@ test("weist unauthentisierte MCP-Anfragen vor dem Broker mit einer OAuth-Challen
 
 test("filtert die Toolinventur auf die explizite Freigabeliste", async () => {
   await withServer({
-    verifyAccessToken: async () => ({ ok: true, subject: "approved-owner" }),
+    verifyAccessToken: async () => ({ ok: true, subject: "approved-owner", expiresAt: Math.floor(Date.now() / 1000) + 3600 }),
     forward: async () => ({
       upstream: new Response(null, { status: 200, headers: { "content-type": "application/json", "mcp-session-id": "opaque-session" } }),
       responseBody: Buffer.from(JSON.stringify({
@@ -93,7 +94,7 @@ test("filtert die Toolinventur auf die explizite Freigabeliste", async () => {
 test("blockiert nicht freigegebene Tools vor dem Broker", async () => {
   let forwarded = 0;
   await withServer({
-    verifyAccessToken: async () => ({ ok: true, subject: "approved-owner" }),
+    verifyAccessToken: async () => ({ ok: true, subject: "approved-owner", expiresAt: Math.floor(Date.now() / 1000) + 3600 }),
     forward: async () => { forwarded += 1; throw new Error("must not run"); },
   }, async (base) => {
     const response = await fetch(`${base}/mcp`, {
