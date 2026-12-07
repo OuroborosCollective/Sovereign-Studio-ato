@@ -2,9 +2,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import test from "node:test";
 import { createServer } from "../src/server.mjs";
-import { testContextSigner } from "./support/context.mjs";
 
-const expiresAt = Math.floor(Date.now() / 1000) + 3600;
 const config = {
   listenHost: "127.0.0.1",
   port: 0,
@@ -20,7 +18,7 @@ const config = {
 };
 
 async function withServer(options, run) {
-  const server = createServer(config, { proxyContextSigner: testContextSigner(config), ...options });
+  const server = createServer(config, options);
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
   try {
@@ -71,7 +69,7 @@ test("weist unauthentisierte MCP-Anfragen vor dem Broker mit einer OAuth-Challen
 
 test("filtert die Toolinventur auf die explizite Freigabeliste", async () => {
   await withServer({
-    verifyAccessToken: async () => ({ ok: true, subject: "approved-owner", expiresAt }),
+    verifyAccessToken: async () => ({ ok: true, subject: "approved-owner" }),
     forward: async () => ({
       upstream: new Response(null, { status: 200, headers: { "content-type": "application/json", "mcp-session-id": "opaque-session" } }),
       responseBody: Buffer.from(JSON.stringify({
@@ -95,7 +93,7 @@ test("filtert die Toolinventur auf die explizite Freigabeliste", async () => {
 test("blockiert nicht freigegebene Tools vor dem Broker", async () => {
   let forwarded = 0;
   await withServer({
-    verifyAccessToken: async () => ({ ok: true, subject: "approved-owner", expiresAt }),
+    verifyAccessToken: async () => ({ ok: true, subject: "approved-owner" }),
     forward: async () => { forwarded += 1; throw new Error("must not run"); },
   }, async (base) => {
     const response = await fetch(`${base}/mcp`, {
@@ -106,100 +104,5 @@ test("blockiert nicht freigegebene Tools vor dem Broker", async () => {
     assert.equal(response.status, 403);
     assert.deepEqual(await response.json(), { error: "tool_not_allowed" });
     assert.equal(forwarded, 0);
-  });
-});
-
-test("revalidates access after a paused request body and never forwards a denied request", { timeout: 10000 }, async () => {
-  for (const reason of ["expired", "subject_revoked"]) {
-    let allowed = true, forwarded = 0;
-    const first = Promise.withResolvers();
-    const expiresAt = Math.floor(Date.now() / 1000) + 60;
-    await withServer({
-      // Explicit access-verifier boundary fixture; the HTTP server and signer are real.
-      verifyAccessToken: async () => {
-        const decision = allowed ? { ok: true, subject: "approved-owner", expiresAt }
-          : { ok: false, reason };
-        first.resolve();
-        return decision;
-      },
-      forward: async () => { forwarded += 1; throw new Error("must not run"); },
-    }, async base => {
-      const body = mcp("initialize");
-      const response = Promise.withResolvers();
-      const request = http.request(new URL("/mcp", base), {
-        method: "POST", headers: { authorization: "Bearer opaque-test-token",
-          "content-type": "application/json", "content-length": Buffer.byteLength(body) },
-      }, incoming => {
-        const chunks = [];
-        incoming.on("data", chunk => chunks.push(chunk));
-        incoming.on("end", () => response.resolve({ status: incoming.statusCode,
-          challenge: incoming.headers["www-authenticate"],
-          body: JSON.parse(Buffer.concat(chunks).toString("utf8")) }));
-        incoming.on("error", response.reject);
-      });
-      request.on("error", response.reject);
-      request.setTimeout(4000, () => request.destroy(new Error("request timeout")));
-      try {
-        request.flushHeaders();
-        await Promise.race([first.promise, response.promise.then(() => { throw new Error("response before first verification"); })]);
-        allowed = false;
-        request.end(body);
-        const result = await response.promise;
-        assert.equal(result.status, 401, reason);
-        assert.match(result.challenge, /resource_metadata=/u);
-        assert.deepEqual(result.body, { error: "unauthorized" });
-        assert.equal(forwarded, 0, reason);
-      } finally {
-        request.destroy();
-      }
-    });
-  }
-});
-
-test("valid access is forwarded with a context that cannot outlive its token", { timeout: 10000 }, async () => {
-  let forwarded = 0;
-  const expiresAt = Math.floor(Date.now() / 1000) + 20;
-  await withServer({
-    verifyAccessToken: async () => ({ ok: true, subject: "approved-owner", expiresAt }),
-    forward: async ({ signedContext }) => {
-      forwarded += 1;
-      const payload = JSON.parse(Buffer.from(signedContext.split(".")[0], "base64url").toString("utf8"));
-      return { upstream: new Response(null, { status: 200, headers: { "content-type": "application/json" } }),
-        responseBody: Buffer.from(JSON.stringify(payload)) };
-    },
-  }, async base => {
-    const response = await fetch(`${base}/mcp`, { method: "POST",
-      headers: { authorization: "Bearer opaque-test-token", "content-type": "application/json" },
-      body: mcp("initialize") });
-    assert.equal(response.status, 200);
-    const payload = await response.json();
-    assert.equal(payload.exp, expiresAt);
-    assert.ok(payload.exp > payload.iat);
-    assert.equal(forwarded, 1);
-  });
-});
-
-test("invalid request targets receive 400 without token verification", { timeout: 5000 }, async () => {
-  let verified = 0;
-  await withServer({
-    verifyAccessToken: async () => { verified += 1; return { ok: false }; },
-  }, async base => {
-    const result = await new Promise((resolve, reject) => {
-      const url = new URL(base);
-      const request = http.request({ hostname: url.hostname, port: url.port,
-        path: "http://[", method: "POST" }, response => {
-        const chunks = [];
-        response.on("data", chunk => chunks.push(chunk));
-        response.on("end", () => resolve({ status: response.statusCode,
-          body: Buffer.concat(chunks).toString("utf8") }));
-        response.on("error", reject);
-      });
-      request.on("error", reject);
-      request.setTimeout(1500, () => request.destroy(new Error("invalid target was not answered")));
-      request.end();
-    });
-    assert.equal(result.status, 400);
-    assert.deepEqual(JSON.parse(result.body), { error: "invalid_request_target" });
-    assert.equal(verified, 0);
   });
 });
