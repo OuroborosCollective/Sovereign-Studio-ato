@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import test from "node:test";
-import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { decodeJwt, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { createAccessVerifier, parseBearerAuthorization } from "../src/auth.mjs";
 
 const issuer = "https://issuer.example";
@@ -57,16 +57,31 @@ test("akzeptiert ausschließlich signierte Tokens mit exaktem Owner, Audience un
       requiredScope: "sovereign:mcp:use",
       allowedSubjects: new Set(["approved-owner"]),
     });
-    assert.deepEqual(await verify(await issue(privateKey)), { ok: true, subject: "approved-owner" });
+    const valid = await issue(privateKey);
+    assert.deepEqual(await verify(valid), { ok: true, subject: "approved-owner", expiresAt: decodeJwt(valid).exp });
     assert.deepEqual(await verify(await issue(privateKey, { scope: "openid profile" })), { ok: false, reason: "scope_missing" });
     assert.deepEqual(await verify(await issue(privateKey, { sub: "different-owner" })), { ok: false, reason: "subject_not_allowed" });
     assert.deepEqual(await verify("not-a-jwt"), { ok: false, reason: "missing_or_malformed" });
   });
 });
 
-test("akzeptiert nur einen syntaktisch eindeutigen Bearer-Header", () => {
+test("akzeptiert einen syntaktisch eindeutigen Bearer-Header unabhängig von der Schreibweise", () => {
   assert.equal(parseBearerAuthorization("Bearer one.two_three-~"), "one.two_three-~");
-  assert.equal(parseBearerAuthorization("bearer one.two"), null);
+  assert.equal(parseBearerAuthorization("bearer one.two"), "one.two");
   assert.equal(parseBearerAuthorization("Basic value"), null);
   assert.equal(parseBearerAuthorization(undefined), null);
+});
+
+test("retains the verified expiry and rejects JWTs without an expiry", async () => {
+  await withJwks(async (privateKey, jwksUrl) => {
+    const verify = createAccessVerifier({ issuer, jwksUrl, audience,
+      requiredScope: "sovereign:mcp:use", allowedSubjects: new Set(["approved-owner"]) });
+    const expiresAt = Math.floor(Date.now() / 1000) + 60;
+    const token = () => new SignJWT({ scope: "sovereign:mcp:use" })
+      .setProtectedHeader({ alg: "RS256", kid: "test-key" })
+      .setIssuer(issuer).setAudience(audience).setSubject("approved-owner");
+    const verified = await verify(await token().setExpirationTime(expiresAt).sign(privateKey));
+    assert.deepEqual(verified, { ok: true, subject: "approved-owner", expiresAt });
+    assert.equal((await verify(await token().sign(privateKey))).ok, false);
+  });
 });

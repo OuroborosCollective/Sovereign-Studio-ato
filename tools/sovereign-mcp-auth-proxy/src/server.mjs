@@ -1,9 +1,12 @@
 import http from "node:http";
 import { createAccessVerifier, challengeHeader, parseBearerAuthorization, assertHttpsUrl } from "./auth.mjs";
 import { createOAuthBridge } from "./oauthBridge.mjs";
+import { filterToolListResponse, isAllowedOrigin, methodRequiresAllowedTool,
+  readBoundedUpstreamBody, upstreamHeaders, upstreamTimeoutMs } from "./mcpBoundary.mjs";
+import { CONTEXT_HEADER, PRIVATE_HEADER_PREFIX, createProxyContextSigner } from "./proxyContext.mjs";
 
 const MAX_BODY_BYTES = 1_048_576;
-const UPSTREAM_TIMEOUT_MS = 15_000;
+const MAX_UPSTREAM_BODY_BYTES = 2_097_152;
 
 function env(name) {
   const value = process.env[name]?.trim();
@@ -44,6 +47,12 @@ export function loadConfig(environment = process.env) {
   };
   const requiredScope = get("MCP_REQUIRED_SCOPE");
   if (/\s/u.test(requiredScope)) throw new Error("MCP_REQUIRED_SCOPE must contain one scope token");
+  const optionalGrant = name => environment[name]?.trim() ? parseCsv(name) : new Set();
+  const allowedOrigins = environment.MCP_ALLOWED_ORIGINS === undefined
+    ? new Set([new URL(resourceUrl).origin]) : parseCsv("MCP_ALLOWED_ORIGINS");
+  for (const origin of allowedOrigins) {
+    if (!isAllowedOrigin(origin, allowedOrigins)) throw new Error("MCP_ALLOWED_ORIGINS must contain exact HTTPS origins");
+  }
   return {
     listenHost: environment.LISTEN_HOST?.trim() || "0.0.0.0",
     port: Number.parseInt(environment.PORT || "8080", 10),
@@ -61,6 +70,11 @@ export function loadConfig(environment = process.env) {
     requiredScope,
     allowedSubjects: parseCsv("MCP_ALLOWED_SUBJECTS"),
     allowedTools: parseCsv("MCP_ALLOWED_TOOLS"),
+    allowedResources: optionalGrant("MCP_ALLOWED_RESOURCES"),
+    allowedResourceTemplates: optionalGrant("MCP_ALLOWED_RESOURCE_TEMPLATES"),
+    allowedPrompts: optionalGrant("MCP_ALLOWED_PROMPTS"),
+    allowedOrigins,
+    proxyContextKeyFile: environment.MCP_PROXY_CONTEXT_KEY_FILE?.trim() || "",
   };
 }
 
@@ -87,51 +101,6 @@ function readBody(request) {
   });
 }
 
-function methodRequiresAllowedTool(body, allowedTools) {
-  let request;
-  try {
-    request = JSON.parse(body.toString("utf8"));
-  } catch {
-    return { allowed: false, status: 400, code: "invalid_json" };
-  }
-  if (request?.method !== "tools/call") return { allowed: true, method: request?.method };
-  const toolName = request?.params?.name;
-  if (typeof toolName !== "string" || !allowedTools.has(toolName)) {
-    return { allowed: false, status: 403, code: "tool_not_allowed" };
-  }
-  return { allowed: true, method: request.method, toolName };
-}
-
-function filterToolsFromMcpMessage(message, allowedTools) {
-  if (!message?.result?.tools || !Array.isArray(message.result.tools)) return message;
-  return {
-    ...message,
-    result: {
-      ...message.result,
-      tools: message.result.tools.filter((tool) => typeof tool?.name === "string" && allowedTools.has(tool.name)),
-    },
-  };
-}
-
-function filterToolListResponse(body, contentType, allowedTools) {
-  const text = body.toString("utf8");
-  if (contentType.includes("text/event-stream")) {
-    return Buffer.from(text.split(/(\r?\n)/u).map((line) => {
-      if (!line.startsWith("data:")) return line;
-      try {
-        return `data: ${JSON.stringify(filterToolsFromMcpMessage(JSON.parse(line.slice(5).trim()), allowedTools))}`;
-      } catch {
-        return line;
-      }
-    }).join(""), "utf8");
-  }
-  try {
-    return Buffer.from(JSON.stringify(filterToolsFromMcpMessage(JSON.parse(text), allowedTools)), "utf8");
-  } catch {
-    return body;
-  }
-}
-
 function safeResponseHeaders(upstream) {
   const allowed = ["content-type", "mcp-session-id", "mcp-protocol-version"];
   const result = { "cache-control": "no-store" };
@@ -142,21 +111,25 @@ function safeResponseHeaders(upstream) {
   return result;
 }
 
-async function forwardToBroker({ body, request, config }) {
-  const abort = AbortSignal.timeout(UPSTREAM_TIMEOUT_MS);
-  const headers = {
-    "content-type": request.headers["content-type"] || "application/json",
-    "accept": request.headers.accept || "application/json, text/event-stream",
-  };
-  for (const header of ["mcp-session-id", "mcp-protocol-version", "last-event-id"]) {
-    if (typeof request.headers[header] === "string") headers[header] = request.headers[header];
+async function forwardToBroker({ body, request, config, policy, forwardedHeaders, signedContext }) {
+  // This bounds HTTP waiting, not the host broker's independently bounded work.
+  // An HTTP abort must never be reported as proof of host/container cleanup.
+  const abort = AbortSignal.timeout(upstreamTimeoutMs(policy));
+  if (typeof signedContext !== "string" || !signedContext) throw new Error("proxy_context_unavailable");
+  const headers = { ...forwardedHeaders };
+  for (const name of Object.keys(headers)) {
+    const lower = name.toLowerCase();
+    if (lower.startsWith(CONTEXT_HEADER) || lower.startsWith(PRIVATE_HEADER_PREFIX)) delete headers[name];
   }
-  const upstream = await fetch(config.upstreamUrl, { method: request.method, headers, body, signal: abort });
-  const responseBody = Buffer.from(await upstream.arrayBuffer());
+  headers[CONTEXT_HEADER] = signedContext;
+  const upstream = await fetch(config.upstreamUrl, {
+    method: request.method, headers, body, signal: abort, redirect: "manual",
+  });
+  const responseBody = await readBoundedUpstreamBody(upstream, MAX_UPSTREAM_BODY_BYTES);
   return { upstream, responseBody };
 }
 
-export function createServer(config, { verifyAccessToken, forward = forwardToBroker, oauthBridge } = {}) {
+export function createServer(config, { verifyAccessToken, forward = forwardToBroker, oauthBridge, proxyContextSigner } = {}) {
   const verify = verifyAccessToken || createAccessVerifier({
     issuer: config.issuer,
     jwksUrl: config.jwksUrl,
@@ -165,9 +138,16 @@ export function createServer(config, { verifyAccessToken, forward = forwardToBro
     allowedSubjects: config.allowedSubjects,
   });
   const challenge = challengeHeader(config.resourceMetadataUrl, config.requiredScope);
+  const allowedOrigins = config.allowedOrigins ?? new Set([new URL(config.resourceUrl).origin]);
+  const signContext = proxyContextSigner ?? createProxyContextSigner(config);
 
   return http.createServer(async (request, response) => {
-    const url = new URL(request.url || "/", config.resourceUrl);
+    let url;
+    try {
+      url = new URL(request.url || "/", config.resourceUrl);
+    } catch {
+      return json(response, 400, { error: "invalid_request_target" });
+    }
     const isOAuthRoute = url.pathname === "/.well-known/oauth-authorization-server"
       || url.pathname === "/oauth/register"
       || url.pathname === "/oauth/authorize"
@@ -185,14 +165,24 @@ export function createServer(config, { verifyAccessToken, forward = forwardToBro
       }, { "access-control-allow-origin": "*" });
     }
     if (url.pathname !== "/mcp") return json(response, 404, { error: "not_found" });
+    if (!isAllowedOrigin(request.headers.origin, allowedOrigins)) {
+      return json(response, 403, { error: "origin_not_allowed" });
+    }
     if (request.method !== "POST") {
       return json(response, 405, { error: "method_not_allowed" }, { allow: "POST" });
     }
 
     const token = parseBearerAuthorization(request.headers.authorization);
+    const unauthorized = () => json(response, 401, { error: "unauthorized" }, { "www-authenticate": challenge });
     const access = await verify(token);
-    if (!access.ok) {
-      return json(response, 401, { error: "unauthorized" }, { "www-authenticate": challenge });
+    if (!access.ok || !Number.isSafeInteger(access.expiresAt)
+        || access.expiresAt <= Math.floor(Date.now() / 1000)) {
+      return unauthorized();
+    }
+    // The existing private tunnel has its own server-held credential and grant.
+    // Public OAuth callers cannot carry that distinct admission into this path.
+    if (Object.keys(request.headers).some(name => name.toLowerCase().startsWith(PRIVATE_HEADER_PREFIX))) {
+      return json(response, 403, { error: "private_credential_not_allowed" });
     }
 
     let body;
@@ -201,17 +191,52 @@ export function createServer(config, { verifyAccessToken, forward = forwardToBro
     } catch {
       return json(response, 413, { error: "request_too_large" });
     }
-    const policy = methodRequiresAllowedTool(body, config.allowedTools);
+    const policy = methodRequiresAllowedTool(body, config.allowedTools, request.headers);
     if (!policy.allowed) {
+      if (policy.rpcCode) {
+        return json(response, policy.status, { jsonrpc: "2.0", id: policy.requestId ?? null,
+          error: { code: policy.rpcCode, message: "MCP request headers do not match the request body" } });
+      }
       return json(response, policy.status, { error: policy.code });
     }
 
+    const forwardedHeaders = upstreamHeaders(request.headers);
+    // Body intake can outlast the original authorization decision.
+    const refreshed = await verify(token);
+    if (!refreshed.ok || refreshed.subject !== access.subject || refreshed.expiresAt !== access.expiresAt
+        || !config.allowedSubjects.has(refreshed.subject) || refreshed.expiresAt <= Math.floor(Date.now() / 1000)) {
+      return unauthorized();
+    }
+    let signedContext;
     try {
-      const result = await forward({ body, request, config, subject: access.subject });
+      signedContext = signContext({ access: refreshed, body, headers: forwardedHeaders });
+      if (typeof signedContext !== "string" || !signedContext) throw new Error("invalid_proxy_context");
+    } catch (error) {
+      if (error?.message === "CONTEXT_ACCESS_EXPIRED" || error?.message === "CONTEXT_UNVERIFIED_IDENTITY") {
+        return unauthorized();
+      }
+      return json(response, 503, { error: "proxy_context_unavailable" });
+    }
+
+    try {
+      const result = await forward({ body, request, config, subject: refreshed.subject, policy,
+        forwardedHeaders, signedContext });
       const contentType = result.upstream.headers.get("content-type") || "application/json";
-      const responseBody = policy.method === "tools/list"
-        ? filterToolListResponse(result.responseBody, contentType, config.allowedTools)
-        : result.responseBody;
+      let responseBody = result.responseBody;
+      if (policy.method === "tools/list") {
+        const rejected = result.upstream.status < 200 || result.upstream.status >= 300;
+        try {
+          responseBody = filterToolListResponse(responseBody, contentType, config.allowedTools,
+            policy.requestId, { errorsOnly: rejected });
+        } catch (error) {
+          if (!rejected) throw error;
+          // Legacy version rejection and HTTP authorization failures remain
+          // failures with their original status, without disclosing raw bodies.
+          return json(response, result.upstream.status, { error: "upstream_request_rejected" }, {
+            ...safeResponseHeaders(result.upstream), "content-type": "application/json; charset=utf-8",
+          });
+        }
+      }
       response.writeHead(result.upstream.status, safeResponseHeaders(result.upstream));
       response.end(responseBody);
     } catch {
@@ -231,6 +256,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     fusionClientId: config.fusionClientId,
     clientRegistrationKey: config.clientRegistrationKey,
     stateEncryptionKey: config.stateEncryptionKey,
+    requiredScope: config.requiredScope,
   });
   const server = createServer(config, { oauthBridge });
   server.listen(config.port, config.listenHost, () => {

@@ -1,0 +1,35 @@
+{
+  "notice": "Expired test vector only; key is bytes(range(32)), never a deployed credential.",
+  "body": "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"contract-fixture\",\"version\":\"1\"},\"io.modelcontextprotocol/clientCapabilities\":{}}}}",
+  "headers": {
+    "mcp-protocol-version": "2026-07-28",
+    "mcp-method": "tools/list",
+    "mcp-param-future": "opaque%2Fvalue==",
+    "last-event-id": "resume:fixture"
+  },
+  "canonicalHeaders": "[[\"last-event-id\",\"resume:fixture\"],[\"mcp-method\",\"tools/list\"],[\"mcp-param-future\",\"opaque%2Fvalue==\"],[\"mcp-protocol-version\",\"2026-07-28\"]]",
+  "payload": {
+    "v": "sovereign.mcp.proxy-context.v1",
+    "kind": "proxy",
+    "iss": "https://arelogic.space",
+    "aud": "https://arelogic.space/mcp",
+    "sub": "test-only-subject",
+    "grant": {
+      "tools": [
+        "ashen_broker_status",
+        "mcp_control_plane_status"
+      ],
+      "resources": [],
+      "resourceTemplates": [],
+      "prompts": []
+    },
+    "iat": 1700000000,
+    "exp": 1700000030,
+    "jti": "00000000000000000000000000000000",
+    "body_sha256": "77350440f2fa2d7f6a99e7e490c46c89d19f9846e640c614beddc3be05630a18",
+    "headers_sha256": "b70673a3e8831d0e9f479ab4ffdd75bbf7b2f4782cb26a5ad5622f78a2d747da"
+  },
+  "payloadJson": "{\"v\":\"sovereign.mcp.proxy-context.v1\",\"kind\":\"proxy\",\"iss\":\"https://arelogic.space\",\"aud\":\"https://arelogic.space/mcp\",\"sub\":\"test-only-subject\",\"grant\":{\"tools\":[\"ashen_broker_status\",\"mcp_control_plane_status\"],\"resources\":[],\"resourceTemplates\":[],\"prompts\":[]},\"iat\":1700000000,\"exp\":1700000030,\"jti\":\"00000000000000000000000000000000\",\"body_sha256\":\"77350440f2fa2d7f6a99e7e490c46c89d19f9846e640c614beddc3be05630a18\",\"headers_sha256\":\"b70673a3e8831d0e9f479ab4ffdd75bbf7b2f4782cb26a5ad5622f78a2d747da\"}",
+  "context": "eyJ2Ijoic292ZXJlaWduLm1jcC5wcm94eS1jb250ZXh0LnYxIiwia2luZCI6InByb3h5IiwiaXNzIjoiaHR0cHM6Ly9hcmVsb2dpYy5zcGFjZSIsImF1ZCI6Imh0dHBzOi8vYXJlbG9naWMuc3BhY2UvbWNwIiwic3ViIjoidGVzdC1vbmx5LXN1YmplY3QiLCJncmFudCI6eyJ0b29scyI6WyJhc2hlbl9icm9rZXJfc3RhdHVzIiwibWNwX2NvbnRyb2xfcGxhbmVfc3RhdHVzIl0sInJlc291cmNlcyI6W10sInJlc291cmNlVGVtcGxhdGVzIjpbXSwicHJvbXB0cyI6W119LCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6MTcwMDAwMDAzMCwianRpIjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJib2R5X3NoYTI1NiI6Ijc3MzUwNDQwZjJmYTJkN2Y2YTk5ZTdlNDkwYzQ2Yzg5ZDE5Zjk4NDZlNjQwYzYxNGJlZGRjM2JlMDU2MzBhMTgiLCJoZWFkZXJzX3NoYTI1NiI6ImI3MDY3M2EzZTg4MzFkMGU5ZjQ3OWFiNGZmZGQ3NWJiZjdiMmY0NzgyY2IyNmE1YWQ1NjIyZjc4YTJkNzQ3ZGEifQ.WVAbkmrGOoPrXLg5KtU2th1ffZfU12NnbSG8m6SAFL8",
+  "signatureHex": "59501b926ac63a83eb5cb8392ad536b61d5f7d97d4d763676d21bc9ba48014bf"
+}

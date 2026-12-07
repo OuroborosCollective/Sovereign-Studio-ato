@@ -186,6 +186,8 @@ def build_stages(mode: str, *, python_executable: str | None = None) -> tuple[Ga
                     "--exclude",
                     "**/api-fallback/**",
                     "--exclude",
+                    "tools/sovereign-mcp-auth-proxy/test/**/*.test.mjs",
+                    "--exclude",
                     "scripts/sovereign-agent-release-gate.test.mjs",
                     "--exclude",
                     "scripts/required-gate-priority.contract.test.cjs",
