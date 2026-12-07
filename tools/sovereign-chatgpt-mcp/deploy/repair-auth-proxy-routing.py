@@ -119,16 +119,24 @@ def public_metadata(path: str) -> dict:
         return {k: body[k] for k in ("resource", "issuer", "authorization_servers", "authorization_endpoint", "token_endpoint", "registration_endpoint") if k in body}
 
 
-def verify_runtime(image_id: str, networks: set[str], protected_admin: dict) -> None:
+def verify_mcp_metadata() -> None:
+    metadata = public_metadata("/.well-known/oauth-protected-resource/mcp")
+    authorization = public_metadata("/.well-known/oauth-authorization-server")
+    if (metadata.get("resource") != "https://arelogic.space/mcp"
+            or metadata.get("authorization_servers") != ["https://arelogic.space"]
+            or authorization.get("issuer") != "https://arelogic.space"):
+        raise ValueError("PROXY_PUBLIC_METADATA_MISMATCH")
+
+
+def verify_runtime(image_id: str, networks: set[str]) -> None:
     for _ in range(30):
         current = inspect()
         labels = current["Config"].get("Labels") or {}
         verified = False
         if current["Image"] == image_id and current["State"].get("Running") is True and set(current["NetworkSettings"]["Networks"]) == networks and labels.get(ROUTER + "rule") == RULE and labels.get(ROUTER + "priority") == "2000":
             try:
-                metadata = public_metadata("/.well-known/oauth-protected-resource/mcp")
-                authorization = public_metadata("/.well-known/oauth-authorization-server")
-                verified = metadata.get("resource") == "https://arelogic.space/mcp" and metadata.get("authorization_servers") == ["https://arelogic.space"] and authorization.get("issuer") == "https://arelogic.space" and public_metadata("/.well-known/oauth-protected-resource") == protected_admin
+                verify_mcp_metadata()
+                verified = True
             except Exception:
                 verified = False
         if verified:
@@ -148,7 +156,7 @@ def main(*, preflight: bool = False) -> None:
     if os.geteuid() != 0 or COMPOSE.is_symlink() or COMPOSE.parent.is_symlink():
         raise ValueError("PROXY_COMPOSE_AUTHORITY_INVALID")
     if preflight:
-        public_metadata("/.well-known/oauth-protected-resource")
+        verify_mcp_metadata()
         print(json.dumps({"status": "PROXY_PUBLIC_METADATA_PREFLIGHT_VERIFIED", "mutationPerformed": False}))
         return
     previous = inspect()
@@ -174,7 +182,6 @@ def main(*, preflight: bool = False) -> None:
         verify_config(before, compose_config(temporary), image_id, extras)
         if COMPOSE.read_bytes() != original:
             raise ValueError("PROXY_COMPOSE_STALE_HASH")
-        protected_admin = public_metadata("/.well-known/oauth-protected-resource")
         stat = COMPOSE.stat()
         backup_dir = COMPOSE.parent / "routing-recovery-backups"
         backup_dir.mkdir(mode=0o700, exist_ok=True)
@@ -195,7 +202,7 @@ def main(*, preflight: bool = False) -> None:
             try:
                 run(["docker", "compose", "--project-directory", str(COMPOSE.parent), "--project-name", PROJECT,
                      "-f", str(COMPOSE), "up", "-d", "--no-build", "--pull", "never", SERVICE], timeout=120)
-                verify_runtime(image_id, networks, protected_admin)
+                verify_runtime(image_id, networks)
             except Exception:
                 COMPOSE.write_bytes(original)
                 if json.loads(run(["docker", "image", "inspect", declared_image]))[0]["Id"] != image_id:
@@ -206,7 +213,7 @@ def main(*, preflight: bool = False) -> None:
                     run(["docker", "network", "connect", network, PROXY])
                 raise
         else:
-            verify_runtime(image_id, networks, protected_admin)
+            verify_runtime(image_id, networks)
         print(json.dumps({"status": "PROXY_ROUTING_VERIFIED" if mutated else "PROXY_ROUTING_ALREADY_CONFIGURED",
                           "mutationPerformed": mutated, "secretValuesReturned": False,
                           "imageId": image_id, "composeSha256": hashlib.sha256(replacement).hexdigest(),

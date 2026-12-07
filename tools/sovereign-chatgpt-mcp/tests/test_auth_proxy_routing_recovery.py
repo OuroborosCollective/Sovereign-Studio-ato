@@ -1,7 +1,9 @@
 from pathlib import Path
+from contextlib import contextmanager, redirect_stdout
 import importlib.util
+import io
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 import json
 import tempfile
 import os
@@ -38,6 +40,28 @@ networks:
 
 
 class AuthProxyRecoveryTests(unittest.TestCase):
+    @contextmanager
+    def preflight_sandbox(self, metadata):
+        """Exercise the real preflight with isolated files and external adapter doubles."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "docker-compose.yml"
+            original = SOURCE.encode()
+            path.write_bytes(original)
+            output = io.StringIO()
+            with (
+                patch.object(MODULE, "COMPOSE", path),
+                patch.object(MODULE.os, "geteuid", return_value=0),
+                patch.object(MODULE, "public_metadata", side_effect=metadata) as reader,
+                patch.object(MODULE, "run") as docker,
+                redirect_stdout(output),
+            ):
+                try:
+                    yield output, reader
+                finally:
+                    docker.assert_not_called()
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_actual_renderer_preserves_auth_settings_and_attached_external_network(self):
         extra = {"mcp_routing_traefik_public": "traefik-public"}
         result = yaml.safe_load(MODULE.render(SOURCE, IMAGE, extra))
@@ -103,24 +127,67 @@ class AuthProxyRecoveryTests(unittest.TestCase):
                 effect.assert_not_called()
 
     def test_metadata_preflight_is_read_only_when_endpoint_is_missing(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "docker-compose.yml"
-            path.write_text(SOURCE)
-            unavailable = MODULE.urllib.error.HTTPError(
-                "https://arelogic.space/.well-known/oauth-protected-resource", 404, "Not Found", {}, None,
-            )
-            with (
-                patch.object(MODULE, "COMPOSE", path),
-                patch.object(MODULE.os, "geteuid", return_value=0),
-                patch.object(MODULE, "public_metadata", side_effect=unavailable) as metadata,
-                patch.object(MODULE, "run") as docker,
-            ):
-                with self.assertRaises(MODULE.urllib.error.HTTPError):
-                    MODULE.main(preflight=True)
-                metadata.assert_called_once_with("/.well-known/oauth-protected-resource")
-                docker.assert_not_called()
-            self.assertEqual(path.read_text(), SOURCE)
-            self.assertEqual(list(path.parent.iterdir()), [path])
+        mcp_path = "/.well-known/oauth-protected-resource/mcp"
+        issuer_path = "/.well-known/oauth-authorization-server"
+        for unavailable_path in (mcp_path, issuer_path):
+            with self.subTest(unavailable_path=unavailable_path):
+                def metadata(route):
+                    if route == unavailable_path:
+                        raise MODULE.urllib.error.HTTPError(
+                            "https://arelogic.space" + route, 404, "Not Found", {}, None,
+                        )
+                    return {"resource": "https://arelogic.space/mcp",
+                            "authorization_servers": ["https://arelogic.space"],
+                            "issuer": "https://arelogic.space"}
+                with self.preflight_sandbox(metadata) as (output, reader):
+                    with self.assertRaises(MODULE.urllib.error.HTTPError):
+                        MODULE.main(preflight=True)
+                expected_paths = [mcp_path] if unavailable_path == mcp_path else [mcp_path, issuer_path]
+                self.assertEqual(reader.call_args_list, [call(route) for route in expected_paths])
+                self.assertEqual(output.getvalue(), "")
+
+    def test_metadata_preflight_accepts_mcp_routes_when_root_discovery_is_missing(self):
+        responses = {
+            "/.well-known/oauth-protected-resource/mcp": {
+                "resource": "https://arelogic.space/mcp",
+                "authorization_servers": ["https://arelogic.space"],
+            },
+            "/.well-known/oauth-authorization-server": {"issuer": "https://arelogic.space"},
+        }
+        def metadata(route):
+            if route == "/.well-known/oauth-protected-resource":
+                raise MODULE.urllib.error.HTTPError(
+                    "https://arelogic.space" + route, 404, "Not Found", {}, None,
+                )
+            return responses[route]
+        with self.preflight_sandbox(metadata) as (output, reader):
+            MODULE.main(preflight=True)
+        self.assertEqual(reader.call_args_list, [call(route) for route in responses])
+        self.assertEqual(json.loads(output.getvalue()), {
+            "status": "PROXY_PUBLIC_METADATA_PREFLIGHT_VERIFIED", "mutationPerformed": False,
+        })
+
+    def test_metadata_preflight_rejects_misbound_resource_authorization_server_and_issuer(self):
+        mcp_path = "/.well-known/oauth-protected-resource/mcp"
+        issuer_path = "/.well-known/oauth-authorization-server"
+        for route, key, wrong_value in (
+            (mcp_path, "resource", "https://arelogic.space/admin-mcp"),
+            (mcp_path, "authorization_servers", ["https://wrong-issuer.invalid"]),
+            (issuer_path, "issuer", "https://wrong-issuer.invalid"),
+        ):
+            with self.subTest(key=key):
+                responses = {
+                    "/.well-known/oauth-protected-resource": {"resource": "https://arelogic.space/admin-mcp"},
+                    mcp_path: {"resource": "https://arelogic.space/mcp",
+                               "authorization_servers": ["https://arelogic.space"]},
+                    issuer_path: {"issuer": "https://arelogic.space"},
+                }
+                responses[route][key] = wrong_value
+                with self.preflight_sandbox(responses.__getitem__) as (output, reader):
+                    with self.assertRaisesRegex(ValueError, "PROXY_PUBLIC_METADATA_MISMATCH"):
+                        MODULE.main(preflight=True)
+                self.assertEqual(reader.call_args_list, [call(mcp_path), call(issuer_path)])
+                self.assertEqual(output.getvalue(), "")
 
 
     def test_external_alias_allows_only_empty_default_ipam_normalization(self):
@@ -173,6 +240,56 @@ class AuthProxyRecoveryTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), SOURCE.encode())
             self.assertEqual(len(up_calls), 2)
             self.assertEqual(len(list((path.parent / "routing-recovery-backups").glob("*.yml"))), 1)
+
+
+    def test_live_proxy_checks_only_its_explicit_fusionauth_mcp_metadata_routes(self):
+        """Root discovery belongs to a different service and is deliberately absent."""
+        from urllib.error import HTTPError
+        paths = []
+        def metadata(path):
+            paths.append(path)
+            if path == "/.well-known/oauth-protected-resource":
+                raise HTTPError("https://arelogic.space" + path, 404, "Not Found", {}, None)
+            if path == "/.well-known/oauth-protected-resource/mcp":
+                return {"resource": "https://arelogic.space/mcp",
+                        "authorization_servers": ["https://arelogic.space"]}
+            if path == "/.well-known/oauth-authorization-server":
+                return {"issuer": "https://arelogic.space"}
+            raise AssertionError("UNEXPECTED_OAUTH_PATH:" + path)
+        present = {"Image": IMAGE, "State": {"Running": True},
+                   "Config": {"Labels": {MODULE.ROUTER + "rule": MODULE.RULE,
+                                          MODULE.ROUTER + "priority": "2000"}},
+                   "NetworkSettings": {"Networks": {"sovereign-mcp-auth-internal": {}}}}
+        with patch.object(MODULE, "inspect", return_value=present), \
+             patch.object(MODULE, "public_metadata", side_effect=metadata), \
+             patch.object(MODULE, "run", return_value='{"ok": true}'), \
+             patch.object(MODULE.time, "sleep", side_effect=AssertionError("UNEXPECTED_RETRY")):
+            MODULE.verify_runtime(IMAGE, {"sovereign-mcp-auth-internal"})
+        self.assertEqual(paths, ["/.well-known/oauth-protected-resource/mcp",
+                                 "/.well-known/oauth-authorization-server"])
+
+
+    def test_misbound_authorization_server_issuer_fails_closed(self):
+        paths = []
+        def metadata(path):
+            paths.append(path)
+            if path == "/.well-known/oauth-protected-resource/mcp":
+                return {"resource": "https://arelogic.space/mcp",
+                        "authorization_servers": ["https://arelogic.space"]}
+            if path == "/.well-known/oauth-authorization-server":
+                return {"issuer": "https://wrong-issuer.invalid"}
+            raise AssertionError("UNEXPECTED_OAUTH_PATH:" + path)
+        present = {"Image": IMAGE, "State": {"Running": True},
+                   "Config": {"Labels": {MODULE.ROUTER + "rule": MODULE.RULE,
+                                          MODULE.ROUTER + "priority": "2000"}},
+                   "NetworkSettings": {"Networks": {"sovereign-mcp-auth-internal": {}}}}
+        with patch.object(MODULE, "inspect", return_value=present), \
+             patch.object(MODULE, "public_metadata", side_effect=metadata), \
+             patch.object(MODULE, "run", return_value='{"ok": true}'), \
+             patch.object(MODULE.time, "sleep", side_effect=RuntimeError("EXPECTED_REJECT")):
+            with self.assertRaisesRegex(RuntimeError, "EXPECTED_REJECT"):
+                MODULE.verify_runtime(IMAGE, {"sovereign-mcp-auth-internal"})
+        self.assertNotIn("/.well-known/oauth-protected-resource", paths)
 
 
 if __name__ == "__main__":
