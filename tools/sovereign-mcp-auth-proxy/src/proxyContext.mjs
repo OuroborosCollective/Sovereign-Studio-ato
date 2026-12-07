@@ -76,7 +76,7 @@ export function readProtectedContextKey(path) {
   }
 }
 
-export function signProxyContext({ issuer, resource, subject, grant, body, headers }, key, {
+export function signProxyContext({ issuer, resource, subject, grant, body, headers, expiresAt }, key, {
   nowSeconds = () => Math.floor(Date.now() / 1000),
   randomId = () => randomBytes(16).toString("hex"),
 } = {}) {
@@ -85,13 +85,17 @@ export function signProxyContext({ issuer, resource, subject, grant, body, heade
   const iat = nowSeconds(), jti = randomId();
   if (!Number.isSafeInteger(iat) || iat < 0 || !Number.isSafeInteger(iat + CONTEXT_TTL_SECONDS)
       || typeof jti !== "string" || !/^[0-9a-f]{32}$/u.test(jti)) throw new Error("CONTEXT_INVALID_LIFETIME");
+  if (expiresAt !== undefined && (!Number.isSafeInteger(expiresAt) || expiresAt <= iat)) {
+    throw new Error("CONTEXT_ACCESS_EXPIRED");
+  }
+  const exp = expiresAt === undefined ? iat + CONTEXT_TTL_SECONDS : Math.min(iat + CONTEXT_TTL_SECONDS, expiresAt);
   // Time and randomness here belong only to authentication/replay control.
   const payload = {
     v: CONTEXT_VERSION, kind: "proxy",
     iss: boundedString(issuer, 2048, "CONTEXT_INVALID_IDENTITY"),
     aud: boundedString(resource, 2048, "CONTEXT_INVALID_IDENTITY"),
     sub: boundedString(subject, 256, "CONTEXT_INVALID_IDENTITY"),
-    grant: normalizedGrant(grant), iat, exp: iat + CONTEXT_TTL_SECONDS, jti,
+    grant: normalizedGrant(grant), iat, exp, jti,
     body_sha256: digest(body), headers_sha256: digest(canonicalMcpHeaders(headers)),
   };
   const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
@@ -102,14 +106,17 @@ export function signProxyContext({ issuer, resource, subject, grant, body, heade
 }
 
 export function createProxyContextSigner(config, {
-  readKey = readProtectedContextKey, nowSeconds, randomId,
+  readKey = readProtectedContextKey, nowSeconds = () => Math.floor(Date.now() / 1000), randomId,
 } = {}) {
   return ({ access, body, headers }) => {
     if (access?.ok !== true || typeof access.subject !== "string"
         || !config.allowedSubjects.has(access.subject)) throw new Error("CONTEXT_UNVERIFIED_IDENTITY");
+    if (!Number.isSafeInteger(access.expiresAt) || access.expiresAt <= nowSeconds()) {
+      throw new Error("CONTEXT_ACCESS_EXPIRED");
+    }
     const key = readKey(config.proxyContextKeyFile);
     return signProxyContext({ issuer: config.issuer, resource: config.resourceUrl,
-      subject: access.subject, body, headers, grant: {
+      subject: access.subject, expiresAt: access.expiresAt, body, headers, grant: {
         tools: [...config.allowedTools], resources: [...(config.allowedResources ?? [])],
         resourceTemplates: [...(config.allowedResourceTemplates ?? [])], prompts: [...(config.allowedPrompts ?? [])],
       } }, key, { nowSeconds, randomId });

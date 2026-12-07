@@ -20,6 +20,7 @@ const config = {
 const allowed = { name: "mcp_control_plane_status", inputSchema: { type: "object" } };
 const forbidden = { name: "repository_push_main", inputSchema: { privateSchemaMarker: true } };
 const token = "Bearer external-http-test-token";
+const expiresAt = Math.floor(Date.now() / 1000) + 3600;
 const requestBody = (method, params = {}) => ({ jsonrpc: "2.0", id: 11, method, params });
 const list = (tools, nextCursor) => ({ jsonrpc: "2.0", id: 11,
   result: { tools, resultType: "complete", ...(nextCursor === undefined ? {} : { nextCursor }) } });
@@ -46,7 +47,7 @@ async function withProxy(reply, run, options = {}) {
     upstreamUrl: `http://127.0.0.1:${upstream.address().port}/mcp`,
   };
   const proxy = createServer(proxyConfig, {
-    verifyAccessToken: options.verify ?? (async () => ({ ok: true, subject: "test-owner" })),
+    verifyAccessToken: options.verify ?? (async () => ({ ok: true, subject: "test-owner", expiresAt })),
     proxyContextSigner: options.signer === null ? undefined : options.signer ?? testContextSigner(proxyConfig),
   });
   await new Promise(resolve => proxy.listen(0, "127.0.0.1", resolve));
@@ -278,7 +279,7 @@ test("protected discovery is checked again on every page and denial reveals no s
       assert.deepEqual(await response.json(), { error: "unauthorized" });
     }
     assert.equal(received.length, 1);
-  }, { verify: async () => ({ ok: valid, subject: valid ? "test-owner" : undefined }) });
+  }, { verify: async () => ({ ok: valid, subject: valid ? "test-owner" : undefined, expiresAt }) });
 });
 
 test("only a fresh signed verified-principal context reaches the broker, never caller context headers", async () => {

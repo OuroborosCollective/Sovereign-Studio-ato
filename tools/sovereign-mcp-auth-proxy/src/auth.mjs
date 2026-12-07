@@ -60,7 +60,12 @@ export function createAccessVerifier({ issuer, jwksUrl, audience, requiredScope,
       if (!scopesFromClaim(payload.scope).has(requiredScope)) {
         return { ok: false, reason: "scope_missing" };
       }
-      return { ok: true, subject };
+      const expiresAt = Math.floor(payload.exp);
+      if (typeof payload.exp !== "number" || !Number.isSafeInteger(expiresAt)
+          || expiresAt <= Math.floor(Date.now() / 1000)) {
+        return { ok: false, reason: "verification_failed" };
+      }
+      return { ok: true, subject, expiresAt };
     } catch {
       return { ok: false, reason: "verification_failed" };
     }

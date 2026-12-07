@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import test from "node:test";
-import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { decodeJwt, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { createAccessVerifier, parseBearerAuthorization } from "../src/auth.mjs";
 
 const issuer = "https://issuer.example";
@@ -57,7 +57,8 @@ test("akzeptiert ausschließlich signierte Tokens mit exaktem Owner, Audience un
       requiredScope: "sovereign:mcp:use",
       allowedSubjects: new Set(["approved-owner"]),
     });
-    assert.deepEqual(await verify(await issue(privateKey)), { ok: true, subject: "approved-owner" });
+    const valid = await issue(privateKey);
+    assert.deepEqual(await verify(valid), { ok: true, subject: "approved-owner", expiresAt: decodeJwt(valid).exp });
     assert.deepEqual(await verify(await issue(privateKey, { scope: "openid profile" })), { ok: false, reason: "scope_missing" });
     assert.deepEqual(await verify(await issue(privateKey, { sub: "different-owner" })), { ok: false, reason: "subject_not_allowed" });
     assert.deepEqual(await verify("not-a-jwt"), { ok: false, reason: "missing_or_malformed" });

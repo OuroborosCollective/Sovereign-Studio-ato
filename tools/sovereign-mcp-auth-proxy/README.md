@@ -14,7 +14,8 @@ application/package files in the running, unmounted image match the captured
 host bytes. Credentials and `proxy.env` are excluded from source and image
 build context.
 
-The existing FusionAuth verifier and OAuth bridge retain their source bytes.
+The OAuth bridge retains its captured source bytes. The FusionAuth verifier retains
+its existing trust boundaries and now requires and carries the verified token expiry.
 The MCP boundary adds modern mirrored-header validation and forwarding, explicit
 Origin validation, single-request admission and fail-closed JSON/SSE tool-list
 filtering. Tool filtering preserves opaque cursors and modern result metadata,
@@ -42,7 +43,10 @@ It neither deploys the proxy nor certifies the real owner's FusionAuth session.
 ## Authenticated upstream context
 
 FusionAuth remains the public caller's authentication owner. After its existing
-verification and allowlist checks, the proxy signs a short-lived request context
+verification and allowlist checks, the proxy revalidates the token after reading
+the request body, immediately before signing. It rejects stale access and caps
+the context expiry at the earlier of the token expiry and the 30-second limit.
+The proxy signs a short-lived request context
 containing the verified subject, issuer/resource, explicit catalog grant, exact
 body and forwarded MCP-header digests. The canonical MCP server resolves that
 context against its protected policy before exposing schemas or executing tools.

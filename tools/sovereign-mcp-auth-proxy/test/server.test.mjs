@@ -4,6 +4,7 @@ import test from "node:test";
 import { createServer } from "../src/server.mjs";
 import { testContextSigner } from "./support/context.mjs";
 
+const expiresAt = Math.floor(Date.now() / 1000) + 3600;
 const config = {
   listenHost: "127.0.0.1",
   port: 0,
@@ -70,7 +71,7 @@ test("weist unauthentisierte MCP-Anfragen vor dem Broker mit einer OAuth-Challen
 
 test("filtert die Toolinventur auf die explizite Freigabeliste", async () => {
   await withServer({
-    verifyAccessToken: async () => ({ ok: true, subject: "approved-owner" }),
+    verifyAccessToken: async () => ({ ok: true, subject: "approved-owner", expiresAt }),
     forward: async () => ({
       upstream: new Response(null, { status: 200, headers: { "content-type": "application/json", "mcp-session-id": "opaque-session" } }),
       responseBody: Buffer.from(JSON.stringify({
@@ -94,7 +95,7 @@ test("filtert die Toolinventur auf die explizite Freigabeliste", async () => {
 test("blockiert nicht freigegebene Tools vor dem Broker", async () => {
   let forwarded = 0;
   await withServer({
-    verifyAccessToken: async () => ({ ok: true, subject: "approved-owner" }),
+    verifyAccessToken: async () => ({ ok: true, subject: "approved-owner", expiresAt }),
     forward: async () => { forwarded += 1; throw new Error("must not run"); },
   }, async (base) => {
     const response = await fetch(`${base}/mcp`, {

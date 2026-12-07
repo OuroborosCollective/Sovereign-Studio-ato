@@ -97,7 +97,7 @@ test("signer derives identity and grants only from verified access and configure
     assert.throws(() => signer({ access, body: Buffer.from(vector.body), headers: vector.headers }), /CONTEXT_UNVERIFIED_IDENTITY/u);
   }
   assert.equal(keyReads, 0);
-  const result = signer({ access: { ok: true, subject: vector.payload.sub, grant: { tools: ["forged"] } },
+  const result = signer({ access: { ok: true, subject: vector.payload.sub, expiresAt: vector.payload.iat + 60, grant: { tools: ["forged"] } },
     body: Buffer.from(vector.body), headers: vector.headers, kind: "local-control-plane" });
   assert.equal(result, vector.context);
   assert.equal(decode(result).kind, "proxy");
@@ -140,7 +140,7 @@ test("protected key loading accepts only the configured regular private file and
 test("missing key configuration remains an explicit failure, never an unsigned attestation", () => {
   const signer = createProxyContextSigner({ issuer: vector.payload.iss, resourceUrl: vector.payload.aud,
     allowedSubjects: new Set([vector.payload.sub]), allowedTools: new Set(vector.payload.grant.tools) });
-  assert.throws(() => signer({ access: { ok: true, subject: vector.payload.sub },
+  assert.throws(() => signer({ access: { ok: true, subject: vector.payload.sub, expiresAt: Math.floor(Date.now() / 1000) + 60 },
     body: Buffer.from(vector.body), headers: vector.headers }), /CONTEXT_KEY_UNAVAILABLE/u);
 });
 
@@ -159,4 +159,18 @@ test("verified access limits context expiry and cannot sign at or after expiry",
   for (const expiresAt of [now, now - 1, undefined, NaN, Infinity]) {
     assert.throws(() => signer(request({ ...access, expiresAt })), /CONTEXT_ACCESS_EXPIRED/u);
   }
+});
+
+test("expiry during signing key read is rejected at issuance", () => {
+  const config = { issuer: vector.payload.iss, resourceUrl: vector.payload.aud,
+    allowedSubjects: new Set([vector.payload.sub]), allowedTools: new Set(vector.payload.grant.tools) };
+  let now = vector.payload.iat;
+  const expiresAt = now + 1;
+  const signer = createProxyContextSigner(config, {
+    nowSeconds: () => now,
+    randomId: clock.randomId,
+    readKey: () => { now = expiresAt; return testKey(); },
+  });
+  assert.throws(() => signer({ access: { ok: true, subject: vector.payload.sub, expiresAt },
+    body: Buffer.from(vector.body), headers: vector.headers }), /CONTEXT_ACCESS_EXPIRED/u);
 });
