@@ -1,0 +1,14 @@
+{
+  "name": "sovereign-mcp-auth-proxy-candidate",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "check": "node --check src/auth.mjs && node --check src/oauthBridge.mjs && node --check src/healthcheck.mjs && node --check src/server.mjs",
+    "test": "node --test test/*.test.mjs",
+    "start": "node src/server.mjs"
+  },
+  "dependencies": {
+    "jose": "^6.1.0"
+  }
+}
