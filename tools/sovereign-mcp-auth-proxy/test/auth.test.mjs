@@ -88,3 +88,17 @@ test("verwirft fremde Audience, Issuer, Signatur und abgelaufene echte Test-JWTs
     }
   });
 });
+
+test("retains the verified expiry and rejects JWTs without an expiry", async () => {
+  await withJwks(async (privateKey, jwksUrl) => {
+    const verify = createAccessVerifier({ issuer, jwksUrl, audience,
+      requiredScope: "sovereign:mcp:use", allowedSubjects: new Set(["approved-owner"]) });
+    const expiresAt = Math.floor(Date.now() / 1000) + 60;
+    const token = () => new SignJWT({ scope: "sovereign:mcp:use" })
+      .setProtectedHeader({ alg: "RS256", kid: "test-key" })
+      .setIssuer(issuer).setAudience(audience).setSubject("approved-owner");
+    const verified = await verify(await token().setExpirationTime(expiresAt).sign(privateKey));
+    assert.deepEqual(verified, { ok: true, subject: "approved-owner", expiresAt });
+    assert.equal((await verify(await token().sign(privateKey))).ok, false);
+  });
+});

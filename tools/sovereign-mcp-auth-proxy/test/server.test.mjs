@@ -107,3 +107,73 @@ test("blockiert nicht freigegebene Tools vor dem Broker", async () => {
     assert.equal(forwarded, 0);
   });
 });
+
+test("revalidates access after a paused request body and never forwards a denied request", { timeout: 10000 }, async () => {
+  for (const reason of ["expired", "subject_revoked"]) {
+    let allowed = true, forwarded = 0;
+    const first = Promise.withResolvers();
+    const expiresAt = Math.floor(Date.now() / 1000) + 60;
+    await withServer({
+      // Explicit access-verifier boundary fixture; the HTTP server and signer are real.
+      verifyAccessToken: async () => {
+        const decision = allowed ? { ok: true, subject: "approved-owner", expiresAt }
+          : { ok: false, reason };
+        first.resolve();
+        return decision;
+      },
+      forward: async () => { forwarded += 1; throw new Error("must not run"); },
+    }, async base => {
+      const body = mcp("initialize");
+      const response = Promise.withResolvers();
+      const request = http.request(new URL("/mcp", base), {
+        method: "POST", headers: { authorization: "Bearer opaque-test-token",
+          "content-type": "application/json", "content-length": Buffer.byteLength(body) },
+      }, incoming => {
+        const chunks = [];
+        incoming.on("data", chunk => chunks.push(chunk));
+        incoming.on("end", () => response.resolve({ status: incoming.statusCode,
+          challenge: incoming.headers["www-authenticate"],
+          body: JSON.parse(Buffer.concat(chunks).toString("utf8")) }));
+        incoming.on("error", response.reject);
+      });
+      request.on("error", response.reject);
+      request.setTimeout(4000, () => request.destroy(new Error("request timeout")));
+      try {
+        request.flushHeaders();
+        await Promise.race([first.promise, response.promise.then(() => { throw new Error("response before first verification"); })]);
+        allowed = false;
+        request.end(body);
+        const result = await response.promise;
+        assert.equal(result.status, 401, reason);
+        assert.match(result.challenge, /resource_metadata=/u);
+        assert.deepEqual(result.body, { error: "unauthorized" });
+        assert.equal(forwarded, 0, reason);
+      } finally {
+        request.destroy();
+      }
+    });
+  }
+});
+
+test("valid access is forwarded with a context that cannot outlive its token", { timeout: 10000 }, async () => {
+  let forwarded = 0;
+  const expiresAt = Math.floor(Date.now() / 1000) + 20;
+  await withServer({
+    verifyAccessToken: async () => ({ ok: true, subject: "approved-owner", expiresAt }),
+    forward: async ({ signedContext }) => {
+      forwarded += 1;
+      const payload = JSON.parse(Buffer.from(signedContext.split(".")[0], "base64url").toString("utf8"));
+      return { upstream: new Response(null, { status: 200, headers: { "content-type": "application/json" } }),
+        responseBody: Buffer.from(JSON.stringify(payload)) };
+    },
+  }, async base => {
+    const response = await fetch(`${base}/mcp`, { method: "POST",
+      headers: { authorization: "Bearer opaque-test-token", "content-type": "application/json" },
+      body: mcp("initialize") });
+    assert.equal(response.status, 200);
+    const payload = await response.json();
+    assert.equal(payload.exp, expiresAt);
+    assert.ok(payload.exp > payload.iat);
+    assert.equal(forwarded, 1);
+  });
+});

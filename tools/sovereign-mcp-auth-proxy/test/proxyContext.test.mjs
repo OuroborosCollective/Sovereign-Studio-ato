@@ -143,3 +143,20 @@ test("missing key configuration remains an explicit failure, never an unsigned a
   assert.throws(() => signer({ access: { ok: true, subject: vector.payload.sub },
     body: Buffer.from(vector.body), headers: vector.headers }), /CONTEXT_KEY_UNAVAILABLE/u);
 });
+
+test("verified access limits context expiry and cannot sign at or after expiry", () => {
+  const config = { issuer: vector.payload.iss, resourceUrl: vector.payload.aud,
+    allowedSubjects: new Set([vector.payload.sub]), allowedTools: new Set(vector.payload.grant.tools) };
+  const signer = createProxyContextSigner(config, { readKey: () => testKey(), ...clock });
+  const request = access => ({ access, body: Buffer.from(vector.body), headers: vector.headers });
+  const access = { ok: true, subject: vector.payload.sub };
+  const now = vector.payload.iat;
+  const short = decode(signer(request({ ...access, expiresAt: now + 5 })));
+  assert.equal(short.exp, now + 5);
+  assert.equal(short.iat, now);
+  const long = decode(signer(request({ ...access, expiresAt: now + 60 })));
+  assert.equal(long.exp, now + CONTEXT_TTL_SECONDS);
+  for (const expiresAt of [now, now - 1, undefined, NaN, Infinity]) {
+    assert.throws(() => signer(request({ ...access, expiresAt })), /CONTEXT_ACCESS_EXPIRED/u);
+  }
+});
