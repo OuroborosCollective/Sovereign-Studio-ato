@@ -55,7 +55,7 @@ class DedicatedProxyTests(unittest.TestCase):
     def verify(self, preflight=True, *, ident=None, state=None, upstream=True):
         expected = self.ident if ident is None else ident
         if state is None:
-            state = self.ident + " host true healthy"
+            state = self.ident + " host true healthy\n"
         self.output = io.StringIO()
         with (
             patch.object(MODULE.os, "geteuid", return_value=0),
@@ -84,7 +84,8 @@ class DedicatedProxyTests(unittest.TestCase):
     def test_missing_stale_or_unhealthy_proxy_cannot_fall_back_to_legacy(self):
         for ident, state in (("", None), ("bad", None), ("b" * 64, None),
                              (self.ident, self.ident + " bridge true healthy"),
-                             (self.ident, self.ident + " host true unhealthy")):
+                             (self.ident, self.ident + " host true unhealthy\n"),
+                             (self.ident, self.ident + " host true healthy\nextra\n")):
             with self.subTest(ident=ident, state=state), self.assertRaisesRegex(ValueError, "PROXY_IDENTITY"):
                 self.verify(ident=ident, state=state)
             self.metadata.assert_not_called()
