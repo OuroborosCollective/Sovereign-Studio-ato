@@ -54,7 +54,7 @@ trap 'on_unhandled_error "$LINENO"' ERR
 
 classify_uv_sync_failure() {
   local log_file="$1"
-  if grep -Eqi '(unexpected argument|unrecognized option|unknown option|invalid option|found argument).*(--no-install-project|--no-dev|--locked)' "$log_file"; then
+  if grep -Eqi '(unexpected argument|unrecognized option|unknown option|invalid option|found argument).*(--no-install-project|--no-dev|--locked|--no-managed-python|--no-python-downloads)' "$log_file"; then
     printf 'CLI_COMPATIBILITY\n'
   elif grep -Eqi '(uv\.lock|lock ?file).*(needs? to be updated|out of date|not up[- ]to[- ]date)|locked.*(would|cannot|can.t).*update' "$log_file"; then
     printf 'LOCK_DRIFT\n'
@@ -85,6 +85,21 @@ bounded_uv_version() {
   else
     printf 'unknown\n'
   fi
+}
+
+# Both services hide home directories. A successful root import during staging
+# does not imply that systemd can follow a uv-managed interpreter into a home.
+service_python_is_usable() {
+  local link="$1" target
+  [[ -L "$link" && -f "$link" && -x "$link" ]] || return 1
+  # A private intermediate link can resolve to a system binary as root.
+  while [[ -L "$link" ]]; do
+    target="$(readlink -- "$link")" || return 1
+    [[ "$target" == /* ]] || target="$(dirname -- "$link")/$target"
+    [[ "$target" =~ ^/usr/(local/)?bin/python3(\.[0-9]+)?$ ]] || return 1
+    link="$target"
+  done
+  [[ -f "$link" && -x "$link" ]]
 }
 
 STAGE=preflight
@@ -145,10 +160,11 @@ chmod 0644 "$TEMP/sovereign-toolchain/$REVISION_MARKER_NAME"
 rm -rf "$TEMP/sovereign-toolchain/.venv"
 (
   cd "$TEMP/sovereign-toolchain"
+  unset UV_PYTHON
   UV_SYNC_LOG="$TEMP/uv-sync.log"
   UV_CACHE_DIR="$TEMP/uv-cache"
   install -d -m 0700 -o root -g root "$UV_CACHE_DIR"
-  if ! env -u UV_FROZEN -u UV_LOCKED UV_CACHE_DIR="$UV_CACHE_DIR" uv sync --locked --no-dev --no-install-project >"$UV_SYNC_LOG" 2>&1; then
+  if ! env -u UV_FROZEN -u UV_LOCKED UV_CACHE_DIR="$UV_CACHE_DIR" uv sync --locked --no-dev --no-install-project --no-managed-python --no-python-downloads >"$UV_SYNC_LOG" 2>&1; then
     UV_FAILURE_FAMILY="$(classify_uv_sync_failure "$UV_SYNC_LOG")"
     UV_VERSION="$(bounded_uv_version)"
     UV_OUTPUT_SHA256="$(sha256sum "$UV_SYNC_LOG" | awk '{print $1}')"
@@ -160,6 +176,7 @@ rm -rf "$TEMP/sovereign-toolchain/.venv"
   rm -f "$UV_SYNC_LOG"
   rm -rf "$UV_CACHE_DIR"
   unset UV_SYNC_LOG UV_CACHE_DIR UV_FAILURE_FAMILY UV_VERSION UV_OUTPUT_SHA256
+  service_python_is_usable .venv/bin/python || fail "staged toolchain requires a system Python in /usr/bin or /usr/local/bin"
   PYTHONPATH="$TEMP/sovereign-toolchain/src:$TEMP/sovereign-legacy-mcp-common" \
     .venv/bin/python -c 'import sovereign_toolchain.n8n_evidence_app, uvicorn'
 )

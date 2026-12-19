@@ -314,6 +314,54 @@ def test_uv_sync_uses_private_staging_cache_under_protect_home() -> None:
     assert "UV_CACHE_DIR=/root" not in installer
 
 
+def test_locked_sync_excludes_managed_python_for_both_protected_units() -> None:
+    installer = INSTALLER.read_text("utf-8")
+    for unit in (UNIT, EVIDENCE_UNIT):
+        assert "ProtectHome=true" in unit.read_text("utf-8")
+    sync = next(line for line in installer.splitlines() if " uv sync --locked " in line)
+    assert installer.index("unset UV_PYTHON") < installer.index(sync)
+    assert "--no-managed-python" in sync.split()
+    assert "--no-python-downloads" in sync.split()
+    guard = installer.index("service_python_is_usable .venv/bin/python || fail")
+    assert installer.index(sync) < guard < installer.index(".venv/bin/python -c") < installer.index("MUTATION_STARTED=1")
+
+
+def test_staged_interpreter_checks_real_symlink_target(tmp_path: Path) -> None:
+    installer = INSTALLER.read_text("utf-8")
+    start = installer.index("service_python_is_usable() {")
+    function = installer[start:installer.index("\n}", start) + 2]
+    python = tmp_path / "python"
+    intermediate = tmp_path / "python3"
+    python.symlink_to(intermediate)
+
+    def accepted() -> bool:
+        result = subprocess.run(
+            ["bash", "-c", function + '\nservice_python_is_usable "$1"', "test", str(python)],
+            check=False,
+            capture_output=True,
+        )
+        assert result.returncode in (0, 1)
+        assert not result.stdout and not result.stderr
+        return result.returncode == 0
+
+    assert not accepted()  # Dangling symlink
+    intermediate.symlink_to("/usr/bin/python3")
+    assert not accepted()  # A system binary behind a non-system hop is still unsafe.
+    python.unlink()
+    python.symlink_to("/usr/bin/python3")
+    assert accepted()
+    python.unlink()
+    python.symlink_to("/usr/bin/true")
+    assert not accepted()
+    python.unlink()
+    private_python = tmp_path / "private" / "bin" / "python3.13"
+    private_python.parent.mkdir(parents=True)
+    private_python.write_bytes(Path("/usr/bin/true").read_bytes())
+    private_python.chmod(0o755)
+    python.symlink_to(private_python)
+    assert not accepted()
+
+
 def test_uv_sync_failure_classifier_is_bounded_and_causal(tmp_path: Path) -> None:
     installer = INSTALLER.read_text("utf-8")
     function_body = installer.split("classify_uv_sync_failure() {", 1)[1].split(
@@ -332,7 +380,11 @@ def test_uv_sync_failure_classifier_is_bounded_and_causal(tmp_path: Path) -> Non
         "NETWORK": "failed to fetch package: connection reset by peer",
         "OTHER": "resolver exited for an unclassified bounded reason",
     }
-    for expected, evidence in cases.items():
+    for expected, evidence in [
+        *cases.items(),
+        ("CLI_COMPATIBILITY", "error: unexpected argument '--no-managed-python' found"),
+        ("CLI_COMPATIBILITY", "error: unrecognized option '--no-python-downloads'"),
+    ]:
         log = tmp_path / f"{expected.lower()}.log"
         log.write_text(evidence + "\n", encoding="utf-8")
         completed = subprocess.run(
