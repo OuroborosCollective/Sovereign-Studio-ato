@@ -1411,3 +1411,9 @@ Local evidence includes 84 MCP tests, 36 backend tests, one PostgreSQL-dependent
 Erkenntnis: Der zuvor grüne PR-Head `d08a54b23f775a5185995db69c157f893bfdbce0` korrigierte nur die spätere Runtime-Prüfung und ließ den tatsächlich vorgeschalteten Installer-Abbruch bestehen.
 Evidence: Kausal rot am bisherigen Code: 5 fehlgeschlagene Unterfälle und 1 Fehler. Korrekturcommit `e552e78dbdc75aea8fa741fa47b04cd2b0cfc277`: 15 Routing- und 8 Ashen-Regressionen sowie 2 bestehende Installer-Verträge bestanden; Bash-Syntax, Diff-Prüfung und unabhängiger Review ohne Befund. Externe Testadapter sind keine Live-Evidence. Separate öffentliche GET-Readbacks lieferten am 5.12.2026 für Root-, MCP-Resource- und Issuer-Discovery jeweils HTTP 404.
 Offen: CI am finalen PR-Head und Merge-Readback folgen; produktive Bereitstellung und authentifizierte Ashen-Aktivierung bleiben eigene Arbeit in ARPG-Issue #94. Dieser Arbeitsblock verändert keine produktive Installation.
+
+### 2026-12-19 — Restore the MCP installer’s dedicated OAuth ingress check
+
+Status: PARTIAL. The registry at the operator endpoint lacked all five owner SSH tools. At main `978f2b6c67130b1d602dabdbc98535f5234a040f` the real self-update stopped in `auth_proxy_public_routing_preflight` before MCP replacement. The old check targeted the website host after the MCP endpoint moved.
+Change: Bind installer preflight and final readback to one healthy dedicated proxy, its exact HTTPS metadata and its loopback MCP handshake. Preserve the separate legacy Compose repair and all SSH authorization checks.
+Evidence: The original 15 routing tests passed and the new subdomain cases failed before the patch. Afterward 22 routing tests and 15 directly invoked installer test functions passed locally, plus shell syntax, embedded JS syntax and diff checks. External adapter tests do not attest deployment. Exact-head CI, image verification, live registry and actual SSH inspection remain separate checks.
