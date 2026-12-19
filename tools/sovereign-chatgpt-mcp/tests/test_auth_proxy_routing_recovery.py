@@ -39,6 +39,106 @@ networks:
 """
 
 
+class DedicatedProxyTests(unittest.TestCase):
+    """External HTTP and Docker adapters only. Exercise the real validation code."""
+
+    ident = "a" * 64
+    origin = "https://mcp.arelogic.space"
+    proxy = "sovereign-mcp-subdomain-proxy-1"
+
+    def setUp(self):
+        self.resource = {"resource": self.origin + "/mcp", "authorization_servers": [self.origin]}
+        self.issuer = {"issuer": self.origin, "authorization_endpoint": self.origin + "/oauth/authorize",
+                       "token_endpoint": self.origin + "/oauth/token",
+                       "registration_endpoint": self.origin + "/oauth/register"}
+
+    def verify(self, preflight=True, *, ident=None, state=None, upstream=True):
+        expected = self.ident if ident is None else ident
+        if state is None:
+            state = self.ident + " host true healthy\n"
+        self.output = io.StringIO()
+        with (
+            patch.object(MODULE.os, "geteuid", return_value=0),
+            patch.object(MODULE, "public_metadata", side_effect=[self.resource, self.issuer]) as self.metadata,
+            patch.object(MODULE, "run", side_effect=[state, json.dumps({"ok": upstream})]) as self.command,
+            patch.object(MODULE, "render", side_effect=AssertionError("legacy Compose write")),
+            redirect_stdout(self.output),
+        ):
+            MODULE.main(preflight=preflight, subdomain_container_id=expected)
+
+    def test_both_phases_use_the_same_pinned_ingress_and_never_rewrite_the_apex(self):
+        for preflight in (True, False):
+            with self.subTest(preflight=preflight):
+                self.verify(preflight)
+                result = json.loads(self.output.getvalue())
+                self.assertFalse(result["mutationPerformed"])
+                self.assertEqual(self.metadata.call_args_list, [
+                    call("/.well-known/oauth-protected-resource/mcp", origin=self.origin),
+                    call("/.well-known/oauth-authorization-server", origin=self.origin),
+                ])
+                self.assertEqual(len(self.command.call_args_list), 2)
+                inspect, execute = (c.args[0] for c in self.command.call_args_list)
+                self.assertEqual(inspect[-1], self.proxy)
+                self.assertEqual(execute[:5], ["docker", "exec", self.ident, "node", "-e"])
+
+    def test_missing_stale_or_unhealthy_proxy_cannot_fall_back_to_legacy(self):
+        for ident, state in (("", None), ("bad", None), ("b" * 64, None),
+                             (self.ident, self.ident + " bridge true healthy"),
+                             (self.ident, self.ident + " host true unhealthy\n"),
+                             (self.ident, self.ident + " host true healthy\nextra\n")):
+            with self.subTest(ident=ident, state=state), self.assertRaisesRegex(ValueError, "PROXY_IDENTITY"):
+                self.verify(ident=ident, state=state)
+            self.metadata.assert_not_called()
+            self.assertEqual(self.output.getvalue(), "")
+
+    def test_legacy_or_cross_origin_oauth_metadata_cannot_pass(self):
+        for doc, key in ((self.resource, "resource"), (self.resource, "authorization_servers"),
+                         *((self.issuer, key) for key in self.issuer)):
+            original = doc[key]
+            doc[key] = json.loads(json.dumps(original).replace("mcp.arelogic.space", "arelogic.space"))
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "METADATA_MISMATCH"):
+                self.verify()
+            doc[key] = original
+            self.assertEqual(self.output.getvalue(), "")
+
+    def test_missing_or_unreachable_upstream_fails_closed(self):
+        for phase in (True, False):
+            with self.subTest(preflight=phase), self.assertRaisesRegex(ValueError, "UPSTREAM_MCP_PROTOCOL"):
+                self.verify(phase, upstream=False)
+            self.assertEqual(self.output.getvalue(), "")
+
+    def test_installer_binds_both_readbacks_to_one_proxy(self):
+        script = (PATH.parent / "install-on-vps.sh").read_text("utf-8")
+        preflight = script.index('INSTALL_STAGE="auth_proxy_public_routing_preflight"')
+        backup = script.index('INSTALL_STAGE="backup_existing_control_plane"')
+        check = script.index('INSTALL_STAGE="verify_auth_proxy_public_routing"')
+        self.assertIn(self.proxy, script[preflight:backup])
+        self.assertEqual(script.count("MCP_PROXY_ID="), 1)
+        flag = '--subdomain-container-id "$MCP_PROXY_ID"'
+        self.assertIn("--preflight " + flag, script[preflight:backup])
+        self.assertIn(flag, script[check:])
+
+    def test_readback_requires_owner_and_current_identity(self):
+        with patch.object(MODULE.os, "geteuid", return_value=10001), patch.object(MODULE, "run") as docker:
+            with self.assertRaisesRegex(ValueError, "AUTHORITY_INVALID"):
+                MODULE.main(subdomain_container_id=self.ident)
+            docker.assert_not_called()
+
+    def test_http_reader_uses_only_the_selected_https_origin(self):
+        for origin in ("https://arelogic.space", self.origin):
+            with patch.object(MODULE.urllib.request, "build_opener") as factory:
+                response = factory.return_value.open.return_value.__enter__.return_value
+                response.status = 200
+                response.headers = {"Content-Type": "application/json"}
+                response.read.return_value = b'{"issuer": "ignored"}'
+                MODULE.public_metadata("/.well-known/oauth-authorization-server", origin)
+                request = factory.return_value.open.call_args.args[0]
+                self.assertEqual(request.full_url, origin + "/.well-known/oauth-authorization-server")
+                self.assertIsNone(factory.call_args.args[1].redirect_request(None, None, 302, "", {}, ""))
+        with self.assertRaisesRegex(ValueError, "ORIGIN"):
+            MODULE.public_metadata("/mcp", "https://other.invalid")
+
+
 class AuthProxyRecoveryTests(unittest.TestCase):
     @contextmanager
     def preflight_sandbox(self, metadata):
