@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import os
+from functools import partial
 from pathlib import Path
 import re
 import subprocess
@@ -14,6 +15,9 @@ import urllib.error
 import urllib.request
 
 
+SUBDOMAIN_PROXY = "sovereign-mcp-subdomain-proxy-1"
+SUBDOMAIN_ORIGIN = "https://mcp.arelogic.space"
+APEX_ORIGIN = "https://arelogic.space"
 PROXY = "sovereign-mcp-auth-proxy-sovereign-mcp-auth-proxy-1"
 SERVICE = "sovereign-mcp-auth-proxy"
 COMPOSE = Path("/opt/sovereign-chatgpt-tools/mcp-auth-proxy/docker-compose.yml")
@@ -103,29 +107,85 @@ def verify_config(before: dict, after: dict, image_id: str, extra_networks: dict
         raise ValueError("PROXY_UNRELATED_COMPOSE_CHANGE")
 
 
-def public_metadata(path: str) -> dict:
+def public_metadata(path: str, origin: str = APEX_ORIGIN) -> dict:
+    if origin not in (APEX_ORIGIN, SUBDOMAIN_ORIGIN):
+        raise ValueError("PROXY_ORIGIN_INVALID")
+
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
             return None
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    request = urllib.request.Request("https://arelogic.space" + path, headers={"Accept": "application/json"})
+    request = urllib.request.Request(origin + path, headers={"Accept": "application/json"})
     with opener.open(request, timeout=8) as response:
-        if response.status != 200 or "application/json" not in response.headers.get("Content-Type", ""):
+        media_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        if response.status != 200 or media_type != "application/json":
             raise ValueError("PUBLIC_OAUTH_METADATA_INVALID")
         data = response.read(100001)
         if len(data) > 100000:
             raise ValueError("PUBLIC_OAUTH_METADATA_TOO_LARGE")
         body = json.loads(data)
+        if not isinstance(body, dict):
+            raise ValueError("PUBLIC_OAUTH_METADATA_INVALID")
         return {k: body[k] for k in ("resource", "issuer", "authorization_servers", "authorization_endpoint", "token_endpoint", "registration_endpoint") if k in body}
 
 
-def verify_mcp_metadata() -> None:
-    metadata = public_metadata("/.well-known/oauth-protected-resource/mcp")
-    authorization = public_metadata("/.well-known/oauth-authorization-server")
-    if (metadata.get("resource") != "https://arelogic.space/mcp"
-            or metadata.get("authorization_servers") != ["https://arelogic.space"]
-            or authorization.get("issuer") != "https://arelogic.space"):
+def verify_mcp_metadata(origin: str = APEX_ORIGIN) -> None:
+    read = public_metadata if origin == APEX_ORIGIN else partial(public_metadata, origin=origin)
+    metadata = read("/.well-known/oauth-protected-resource/mcp")
+    authorization = read("/.well-known/oauth-authorization-server")
+    if (metadata.get("resource") != origin + "/mcp"
+            or metadata.get("authorization_servers") != [origin]
+            or authorization.get("issuer") != origin):
         raise ValueError("PROXY_PUBLIC_METADATA_MISMATCH")
+    if origin == SUBDOMAIN_ORIGIN:
+        for key, path in (("authorization_endpoint", "/oauth/authorize"),
+                          ("token_endpoint", "/oauth/token"),
+                          ("registration_endpoint", "/oauth/register")):
+            if authorization.get(key) != origin + path:
+                raise ValueError("PROXY_PUBLIC_METADATA_MISMATCH")
+
+
+def verify_upstream(container: str, *, dedicated: bool) -> None:
+    # Validate the configured target in the proxy, without exporting its environment.
+    source = r"""
+    (async () => {
+      const dedicated = process.argv[1] === "dedicated";
+      const url = dedicated ? process.env.MCP_UPSTREAM_URL : "http://sovereign-chatgpt-mcp:8090/mcp";
+      if (dedicated && (
+        !["http://127.0.0.1:8090/mcp", "http://localhost:8090/mcp"].includes(url) ||
+        process.env.MCP_RESOURCE_URL !== process.argv[2] + "/mcp" ||
+        process.env.MCP_AUTHORIZATION_ISSUER !== process.argv[2]
+      )) throw new Error();
+      const response = await fetch(url, {
+        method: "POST", redirect: "error", signal: AbortSignal.timeout(8000),
+        headers: {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"},
+        body: JSON.stringify({jsonrpc: "2.0", id: 1, method: "initialize", params: {
+          protocolVersion: "2025-06-18", capabilities: {},
+          clientInfo: {name: "sovereign-proxy-readback", version: "1"}
+        }})
+      });
+      let text = await response.text();
+      if (text.startsWith("event:") || text.startsWith("data:"))
+        text = text.split("\n").filter(x => x.startsWith("data:")).map(x => x.slice(5).trim()).pop();
+      const body = JSON.parse(text);
+      console.log(JSON.stringify({ok: response.status === 200 && body.id === 1 &&
+        body.result?.serverInfo?.name === "Sovereign ChatGPT Operator" && !!body.result?.capabilities?.tools}));
+    })().catch(() => console.log(JSON.stringify({ok: false})));
+    """
+    mode = "dedicated" if dedicated else "legacy"
+    if json.loads(run(["docker", "exec", container, "node", "-e", source, mode, SUBDOMAIN_ORIGIN], timeout=15)).get("ok") is not True:
+        raise ValueError("PROXY_UPSTREAM_MCP_PROTOCOL_UNVERIFIED")
+
+
+def verify_subdomain(container_id: str) -> None:
+    if not re.fullmatch(r"[a-f0-9]{64}", container_id):
+        raise ValueError("PROXY_IDENTITY_INVALID")
+    fmt = "{{.Id}} {{.HostConfig.NetworkMode}} {{.State.Running}} {{.State.Health.Status}}"
+    state = run(["docker", "container", "inspect", "--format", fmt, SUBDOMAIN_PROXY])
+    if state != f"{container_id} host true healthy":
+        raise ValueError("PROXY_IDENTITY_MISMATCH")
+    verify_mcp_metadata(SUBDOMAIN_ORIGIN)
+    verify_upstream(container_id, dedicated=True)
 
 
 def verify_runtime(image_id: str, networks: set[str]) -> None:
@@ -144,12 +204,18 @@ def verify_runtime(image_id: str, networks: set[str]) -> None:
         time.sleep(2)
     else:
         raise ValueError("PROXY_RUNTIME_OR_PUBLIC_METADATA_UNVERIFIED")
-    source = """(async()=>{const r=await fetch('http://sovereign-chatgpt-mcp:8090/mcp',{method:'POST',headers:{'Accept':'application/json, text/event-stream','Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'sovereign-proxy-readback',version:'1'}}}),signal:AbortSignal.timeout(8000)});let t=await r.text();if(t.startsWith('event:')||t.startsWith('data:'))t=t.split('\\n').filter(x=>x.startsWith('data:')).map(x=>x.slice(5).trim()).pop();const b=JSON.parse(t);console.log(JSON.stringify({ok:r.status===200&&b.result?.serverInfo?.name==='Sovereign ChatGPT Operator'&&!!b.result?.capabilities?.tools}))})().catch(()=>{console.log(JSON.stringify({ok:false}));process.exitCode=1})"""
-    if json.loads(run(["docker", "exec", PROXY, "node", "-e", source], timeout=15)).get("ok") is not True:
-        raise ValueError("PROXY_UPSTREAM_MCP_PROTOCOL_UNVERIFIED")
+    verify_upstream(PROXY, dedicated=False)
 
 
-def main(*, preflight: bool = False) -> None:
+def main(*, preflight: bool = False, subdomain_container_id: str | None = None) -> None:
+    if subdomain_container_id is not None:
+        if os.geteuid() != 0:
+            raise ValueError("PROXY_COMPOSE_AUTHORITY_INVALID")
+        # Host-network ingress is managed separately. Never edit the legacy Compose project.
+        verify_subdomain(subdomain_container_id)
+        print(json.dumps({"status": "PROXY_PUBLIC_METADATA_PREFLIGHT_VERIFIED" if preflight
+                          else "PROXY_SUBDOMAIN_VERIFIED", "mutationPerformed": False}))
+        return
     if not COMPOSE.exists():
         print(json.dumps({"status": "PROXY_NOT_INSTALLED", "mutationPerformed": False}))
         return
@@ -226,7 +292,9 @@ if __name__ == "__main__":
     try:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--preflight", action="store_true")
-        main(preflight=parser.parse_args().preflight)
+        parser.add_argument("--subdomain-container-id")
+        args = parser.parse_args()
+        main(preflight=args.preflight, subdomain_container_id=args.subdomain_container_id)
     except Exception as error:
         reason = str(error).split(":", 1)[0]
         if isinstance(error, urllib.error.HTTPError):
