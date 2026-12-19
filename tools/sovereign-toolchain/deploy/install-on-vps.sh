@@ -87,6 +87,14 @@ bounded_uv_version() {
   fi
 }
 
+# Both services hide home directories. A successful root import during staging
+# does not imply that systemd can follow a uv-managed interpreter into a home.
+service_python_is_usable() {
+  local resolved
+  resolved="$(realpath -e -- "$1" 2>/dev/null)" || return 1
+  [[ -f "$resolved" && -x "$resolved" && "$resolved" =~ ^/usr/(local/)?bin/python3(\.[0-9]+)?$ ]]
+}
+
 STAGE=preflight
 [[ -n "$SOURCE_DIR" && -d "$SOURCE_DIR" && ! -L "$SOURCE_DIR" ]] || fail "source directory invalid"
 [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]] || fail "expected revision must be a full commit SHA"
@@ -148,7 +156,7 @@ rm -rf "$TEMP/sovereign-toolchain/.venv"
   UV_SYNC_LOG="$TEMP/uv-sync.log"
   UV_CACHE_DIR="$TEMP/uv-cache"
   install -d -m 0700 -o root -g root "$UV_CACHE_DIR"
-  if ! env -u UV_FROZEN -u UV_LOCKED UV_CACHE_DIR="$UV_CACHE_DIR" uv sync --locked --no-dev --no-install-project >"$UV_SYNC_LOG" 2>&1; then
+  if ! env -u UV_FROZEN -u UV_LOCKED UV_CACHE_DIR="$UV_CACHE_DIR" uv sync --locked --no-dev --no-install-project --no-managed-python --no-python-downloads >"$UV_SYNC_LOG" 2>&1; then
     UV_FAILURE_FAMILY="$(classify_uv_sync_failure "$UV_SYNC_LOG")"
     UV_VERSION="$(bounded_uv_version)"
     UV_OUTPUT_SHA256="$(sha256sum "$UV_SYNC_LOG" | awk '{print $1}')"
@@ -160,6 +168,7 @@ rm -rf "$TEMP/sovereign-toolchain/.venv"
   rm -f "$UV_SYNC_LOG"
   rm -rf "$UV_CACHE_DIR"
   unset UV_SYNC_LOG UV_CACHE_DIR UV_FAILURE_FAMILY UV_VERSION UV_OUTPUT_SHA256
+  service_python_is_usable .venv/bin/python || fail "staged toolchain requires a system Python in /usr/bin or /usr/local/bin"
   PYTHONPATH="$TEMP/sovereign-toolchain/src:$TEMP/sovereign-legacy-mcp-common" \
     .venv/bin/python -c 'import sovereign_toolchain.n8n_evidence_app, uvicorn'
 )
