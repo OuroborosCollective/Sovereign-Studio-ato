@@ -182,7 +182,7 @@ def verify_subdomain(container_id: str) -> None:
         raise ValueError("PROXY_IDENTITY_INVALID")
     fmt = "{{.Id}} {{.HostConfig.NetworkMode}} {{.State.Running}} {{.State.Health.Status}}"
     state = run(["docker", "container", "inspect", "--format", fmt, SUBDOMAIN_PROXY])
-    if state != f"{container_id} host true healthy":
+    if state.removesuffix("\n") != f"{container_id} host true healthy":
         raise ValueError("PROXY_IDENTITY_MISMATCH")
     verify_mcp_metadata(SUBDOMAIN_ORIGIN)
     verify_upstream(container_id, dedicated=True)
