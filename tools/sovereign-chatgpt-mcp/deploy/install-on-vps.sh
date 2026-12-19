@@ -1097,7 +1097,9 @@ python3 -m py_compile "$SOURCE_DIR/deploy/run-coordinated-release-readback.py" \
   || fail "coordinated release reconciler timer is missing"
 
 INSTALL_STAGE="auth_proxy_public_routing_preflight"
-python3 "$SOURCE_DIR/deploy/repair-auth-proxy-routing.py" --preflight \
+MCP_PROXY_ID="$(docker container inspect --format '{{.Id}}' sovereign-mcp-subdomain-proxy-1)" \
+  || fail "dedicated MCP ingress could not be identified"
+python3 "$SOURCE_DIR/deploy/repair-auth-proxy-routing.py" --preflight --subdomain-container-id "$MCP_PROXY_ID" \
   || fail "public auth proxy prerequisite check failed before MCP installation"
 
 getent group sovereign-mcp >/dev/null 2>&1 || groupadd --system sovereign-mcp
@@ -3636,7 +3638,7 @@ else
     || fail "first-install state conflicts with predecessor registry evidence"
 fi
 INSTALL_STAGE="verify_auth_proxy_public_routing"
-python3 "$SOURCE_DIR/deploy/repair-auth-proxy-routing.py" \
+python3 "$SOURCE_DIR/deploy/repair-auth-proxy-routing.py" --subdomain-container-id "$MCP_PROXY_ID" \
   || fail "public auth proxy verification failed after MCP installation"
 INSTALL_STAGE="completed"
 INSTALL_COMPLETED=1
