@@ -319,6 +319,7 @@ def test_locked_sync_excludes_managed_python_for_both_protected_units() -> None:
     for unit in (UNIT, EVIDENCE_UNIT):
         assert "ProtectHome=true" in unit.read_text("utf-8")
     sync = next(line for line in installer.splitlines() if " uv sync --locked " in line)
+    assert installer.index("unset UV_PYTHON") < installer.index(sync)
     assert "--no-managed-python" in sync.split()
     assert "--no-python-downloads" in sync.split()
     guard = installer.index("service_python_is_usable .venv/bin/python || fail")
@@ -345,16 +346,19 @@ def test_staged_interpreter_checks_real_symlink_target(tmp_path: Path) -> None:
 
     assert not accepted()  # Dangling symlink
     intermediate.symlink_to("/usr/bin/python3")
+    assert not accepted()  # A system binary behind a non-system hop is still unsafe.
+    python.unlink()
+    python.symlink_to("/usr/bin/python3")
     assert accepted()
-    intermediate.unlink()
-    intermediate.symlink_to("/usr/bin/true")
+    python.unlink()
+    python.symlink_to("/usr/bin/true")
     assert not accepted()
-    intermediate.unlink()
+    python.unlink()
     private_python = tmp_path / "private" / "bin" / "python3.13"
     private_python.parent.mkdir(parents=True)
     private_python.write_bytes(Path("/usr/bin/true").read_bytes())
     private_python.chmod(0o755)
-    intermediate.symlink_to(private_python)
+    python.symlink_to(private_python)
     assert not accepted()
 
 
@@ -376,7 +380,11 @@ def test_uv_sync_failure_classifier_is_bounded_and_causal(tmp_path: Path) -> Non
         "NETWORK": "failed to fetch package: connection reset by peer",
         "OTHER": "resolver exited for an unclassified bounded reason",
     }
-    for expected, evidence in cases.items():
+    for expected, evidence in [
+        *cases.items(),
+        ("CLI_COMPATIBILITY", "error: unexpected argument '--no-managed-python' found"),
+        ("CLI_COMPATIBILITY", "error: unrecognized option '--no-python-downloads'"),
+    ]:
         log = tmp_path / f"{expected.lower()}.log"
         log.write_text(evidence + "\n", encoding="utf-8")
         completed = subprocess.run(
