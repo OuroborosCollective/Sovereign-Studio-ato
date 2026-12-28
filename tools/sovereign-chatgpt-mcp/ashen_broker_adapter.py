@@ -26,6 +26,8 @@ REPO = "https://github.com/OuroborosCollective/ARPG-ARE-D4SC-LOGIC"
 ROOT = Path("/var/lib/unityarpg/.local/share/are-arpg")
 MAX_ISSUE_BYTES = 32768
 MAX_BRIDGE_OUTPUT_BYTES = 262144
+# Owner-approved exact pre-upgrade and LTS migration pins.
+SUPPORTED_EDITOR_PINS = frozenset({"6000.6.8f1", "6000.7.1f1"})
 BRIDGE_TIMEOUT_SECONDS = 100
 BRIDGE_CLEANUP_GRACE_SECONDS = 35
 ADVICE_TIMEOUT_SECONDS = 140
@@ -103,6 +105,34 @@ def run_bridge(argv: list[str], *, timeout: float,
                     process.wait(timeout=3)
                     raise RuntimeError("ASHEN_BRIDGE_CLEANUP_UNVERIFIED") from None
                 raise
+
+def editor_pin_from_bytes(raw: bytes) -> str:
+    """Resolve one exact supported editor version from a revision-bound Unity project file."""
+    if not isinstance(raw, bytes) or len(raw) > 4096:
+        raise ValueError("ASHEN_UNITY_PIN_MISMATCH")
+    try:
+        lines = raw.decode("utf-8", "strict").splitlines()
+    except UnicodeError as exc:
+        raise ValueError("ASHEN_UNITY_PIN_MISMATCH") from exc
+    pins = [line.partition(":")[2].strip() for line in lines
+            if line.startswith("m_EditorVersion:")]
+    if len(pins) != 1 or pins[0] not in SUPPORTED_EDITOR_PINS:
+        raise ValueError("ASHEN_UNITY_PIN_MISMATCH")
+    return pins[0]
+
+
+def source_editor_pin(worktree: Path, source_sha: str, deadline: float) -> str:
+    """The caller must first verify owner, origin, exact source revision and clean inputs."""
+    if not SHA.fullmatch(source_sha):
+        raise ValueError("ASHEN_REVISION_MISMATCH")
+    proc = subprocess.run(["git", "-C", str(worktree), "show",
+                           f"{source_sha}:ProjectSettings/ProjectVersion.txt"],
+                          capture_output=True, check=False,
+                          timeout=remaining_seconds(deadline, 12))
+    if proc.returncode:
+        raise ValueError("ASHEN_UNITY_PIN_MISMATCH")
+    return editor_pin_from_bytes(proc.stdout)
+
 
 def validate_owner(owner_mode: bool) -> bool:
     if owner_mode is not True:
@@ -210,7 +240,8 @@ class AshenBrokerAdapter:
             values.get("expected_source_sha"), values.get("expected_unity_sha"), deadline=deadline)
         catalog_path = worktree / "Tools/Director/neural_catalog.json"
         catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
-        if catalog.get("unity") != "6000.6.8f1":
+        editor_pin = source_editor_pin(worktree, source_sha, deadline)
+        if catalog.get("unity") != editor_pin:
             raise ValueError("ASHEN_UNITY_PIN_MISMATCH")
         departments = {x["id"] for x in catalog["departments"]}
         meta, raw = validate_advice(values, source_sha, unity_sha, departments=departments)
@@ -240,6 +271,7 @@ class AshenBrokerAdapter:
                 or data.get("issueDigest") != hashlib.sha256(raw).hexdigest()):
             raise ValueError("ASHEN_UNTRUSTED_PROBE_OUTPUT")
         return {"ok": True, "status": "ADVISORY_ONLY",
+                "unityEditorVersion": editor_pin,
                 "inputSource": meta["sourceVerification"], "result": data}
 
     def status(self, values: dict[str, Any], *, deadline: float | None = None) -> dict[str, Any]:
@@ -247,8 +279,9 @@ class AshenBrokerAdapter:
             raise ValueError("ASHEN_INVALID_TOOL_ARGUMENTS")
         if deadline is None:
             deadline = time.monotonic() + 40
-        _, source_sha, unity_sha, _ = self._config(values["expected_source_sha"],
+        worktree, source_sha, unity_sha, _ = self._config(values["expected_source_sha"],
                                                 values["expected_unity_sha"], deadline=deadline)
+        editor_pin = source_editor_pin(worktree, source_sha, deadline)
         config = "/var/lib/unityarpg/.local/share/unity-game-director/project.json"
         director = "/var/lib/unityarpg/.local/share/unity-game-director/scripts/director.py"
         proc = subprocess.run(["runuser", "-u", "unityarpg", "--", sys.executable,
@@ -262,7 +295,7 @@ class AshenBrokerAdapter:
         if (data.get("ok") is not True or data.get("action") != "project_status"
                 or not isinstance(details, dict)
                 or details.get("source_commit_sha") != unity_sha
-                or details.get("unity_version") != "6000.6.8f1"):
+                or details.get("unity_version") != editor_pin):
             raise ValueError("ASHEN_UNITY_REVISION_MISMATCH")
         project_root = Path(str(details.get("project_root", ""))).resolve(strict=True)
         if (not project_root.is_relative_to(Path("/var/lib/unityarpg/workspaces"))
@@ -282,8 +315,13 @@ class AshenBrokerAdapter:
         if (head != unity_sha or
                 remote.rstrip("/").removesuffix(".git").lower() != REPO.lower()):
             raise ValueError("ASHEN_UNITY_GIT_ORIGIN_OR_SHA_MISMATCH")
+        if editor_pin_from_bytes(git_as_owner("show", f"{unity_sha}:ProjectSettings/ProjectVersion.txt")) != editor_pin:
+            raise ValueError("ASHEN_UNITY_PIN_MISMATCH")
         porcelain = git_as_owner("status", "--porcelain=v1", "--untracked-files=all")
+        if b"ProjectSettings/ProjectVersion.txt" in porcelain:
+            raise ValueError("ASHEN_UNITY_PIN_MISMATCH")
         return {"ok": True, "status": "DIRECTOR_READ_ONLY", "sourceRevision": source_sha,
+                "unityEditorVersion": editor_pin,
                 "unityWorktreeSha": unity_sha, "processUser": "unityarpg",
                 "worktreeDirty": bool(porcelain), "gitStatusEntries": len(porcelain.splitlines()),
                 "gitStatusSha256": hashlib.sha256(porcelain).hexdigest(),
@@ -331,10 +369,11 @@ class AshenBrokerAdapter:
         }:
             raise ValueError("ASHEN_INVALID_TOOL_ARGUMENTS")
         deadline = time.monotonic() + CONSULT_TIMEOUT_SECONDS
-        root, _, _, _ = self._config(values["expected_source_sha"], values["expected_unity_sha"],
+        root, source_sha, _, _ = self._config(values["expected_source_sha"], values["expected_unity_sha"],
                                     deadline=deadline)
         catalog = json.loads((root / "Tools/Director/neural_catalog.json").read_text(encoding="utf-8"))
-        if catalog.get("unity") != "6000.6.8f1":
+        editor_pin = source_editor_pin(root, source_sha, deadline)
+        if catalog.get("unity") != editor_pin:
             raise ValueError("ASHEN_UNITY_PIN_MISMATCH")
         allowed = {item["id"] for item in catalog["departments"]}
         departments = select_departments(values["departments"], allowed,
