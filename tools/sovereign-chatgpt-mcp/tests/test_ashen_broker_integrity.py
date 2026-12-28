@@ -29,6 +29,9 @@ class SourceReadback(unittest.TestCase):
         self.source.mkdir()
         self.catalog = self.source / "Tools/Director/neural_catalog.json"
         self.catalog.parent.mkdir(parents=True)
+        self.version_file = self.source / "ProjectSettings/ProjectVersion.txt"
+        self.version_file.parent.mkdir()
+        self.version_file.write_text("m_EditorVersion: 6000.6.8f1\n")
         self.catalog.write_text(json.dumps({
             "unity": "6000.6.8f1", "departments": [{"id": "world_design"}],
         }))
@@ -157,6 +160,90 @@ class SourceReadback(unittest.TestCase):
         self.assertTrue(all(not path.exists() for path in paths))
         self.assertEqual("", self.git("status", "--porcelain"))
 
+    def select_reference(self, project_version, catalog_version):
+        self.version_file.write_text(f"m_EditorVersion: {project_version}\n")
+        self.catalog.write_text(json.dumps({
+            "unity": catalog_version, "departments": [{"id": "world_design"}],
+        }))
+        self.git("add", ".")
+        self.git("commit", "--quiet", "-m", "Change exact source version fixture")
+        self.source_sha = self.git("rev-parse", "HEAD").strip()
+        self.values["expected_source_sha"] = self.source_sha
+
+    def test_67_same_catalog_and_source_pin_is_read_only(self):
+        self.select_reference("6000.7.1f1", "6000.7.1f1")
+        with patch.dict(os.environ, {"SOVEREIGN_MCP_ASHEN_SOURCE_SHA": self.source_sha}), \
+                patch.object(adapter, "run_bridge", side_effect=lambda command, **kw: self.external_advisory_result(command)):
+            r = self.subject.advice(self.values)
+        self.assertEqual("ADVISORY_ONLY", r["status"])
+        self.assertFalse(r["result"]["runtimeVerified"])
+        self.assertEqual("6000.7.1f1",r["unityEditorVersion"])
+
+    def test_mixed_source_and_catalog_pins_reject_before_execution(self):
+        self.select_reference("6000.7.1f1", "6000.6.8f1")
+        with patch.dict(os.environ, {"SOVEREIGN_MCP_ASHEN_SOURCE_SHA": self.source_sha}), \
+                patch.object(adapter, "run_bridge") as bridge:
+            with self.assertRaisesRegex(ValueError, "ASHEN_UNITY_PIN_MISMATCH"):
+                self.subject.advice(self.values)
+            bridge.assert_not_called()
+
+    def test_unsupported_editor_version_rejects_before_execution(self):
+        self.select_reference("7000.0.0b2", "7000.0.0b2")
+        with patch.dict(os.environ, {"SOVEREIGN_MCP_ASHEN_SOURCE_SHA": self.source_sha}), \
+                patch.object(adapter, "run_bridge") as bridge:
+            with self.assertRaisesRegex(ValueError, "ASHEN_UNITY_PIN_MISMATCH"):
+                self.subject.advice(self.values)
+            bridge.assert_not_called()
+
+    def status_fixture(self, reported, committed, dirty_version=False):
+        real_run, real_resolve = subprocess.run, Path.resolve
+        project = Path("/var/lib/unityarpg/workspaces/external-adapter-test-fixture")
+        def external_process(command, **kwargs):
+            if command[0] == "git":
+                return real_run(command, **kwargs)
+            self.assertEqual(["runuser", "-u", "unityarpg", "--"], command[:4])
+            if command[4] == "git":
+                if command[-2:] == ["rev-parse", "HEAD"]: result = self.unity_sha
+                elif command[-3:] == ["remote", "get-url", "origin"]: result = adapter.REPO
+                elif command[-2:] == ["show", f"{self.unity_sha}:ProjectSettings/ProjectVersion.txt"]:
+                    result = f"m_EditorVersion: {committed}\n"
+                else:
+                    self.assertIn("--porcelain=v1", command)
+                    result = " M ProjectSettings/ProjectVersion.txt\n" if dirty_version else ""
+                return subprocess.CompletedProcess(command, 0, result.encode(), b"")
+            self.assertEqual("project_status", command[-1])
+            result = {"ok":True,"action":"project_status","data":{
+                "source_commit_sha":self.unity_sha,"unity_version":reported,
+                "project_root":str(project),"tracked_changes":[],"untracked_game_inputs":[]}}
+            return subprocess.CompletedProcess(command,0,json.dumps(result).encode(),b"")
+        def resolve(path, **kwargs):
+            return project if path == project else real_resolve(path, **kwargs)
+        with patch.dict(os.environ, {"SOVEREIGN_MCP_ASHEN_SOURCE_SHA":self.source_sha}), \
+                patch.object(adapter.subprocess,"run",side_effect=external_process), \
+                patch.object(Path,"resolve",autospec=True,side_effect=resolve):
+            return self.subject.status({"expected_source_sha":self.source_sha,"expected_unity_sha":self.unity_sha})
+
+    def test_67_status_matches_independently_read_source_and_project_pin(self):
+        self.select_reference("6000.7.1f1", "6000.7.1f1")
+        result = self.status_fixture("6000.7.1f1", "6000.7.1f1")
+        self.assertEqual("6000.7.1f1",result["unityEditorVersion"])
+        self.assertFalse(result["runtimeVerified"])
+        self.assertEqual("NONE",result["execution"])
+
+    def test_67_status_rejects_lying_director_pin(self):
+        self.select_reference("6000.7.1f1", "6000.7.1f1")
+        with self.assertRaisesRegex(ValueError,"ASHEN_UNITY_PIN_MISMATCH"):
+            self.status_fixture("6000.7.1f1", "6000.6.8f1")
+
+    def test_status_rejects_dirty_project_pin(self):
+        with self.assertRaisesRegex(ValueError,"ASHEN_UNITY_PIN_MISMATCH"):
+            self.status_fixture("6000.6.8f1", "6000.6.8f1",dirty_version=True)
+
+    def test_pin_parser_rejects_missing_duplicate_and_future_beta(self):
+        for raw in (b"", b"m_EditorVersion: 7000.0.0b2\n", b"m_EditorVersion: 6000.6.8f1\nm_EditorVersion: 6000.7.1f1\n", b"m_EditorVersion: 6000.7.1f1\xff"):
+            with self.subTest(raw=raw),self.assertRaisesRegex(ValueError,"ASHEN_UNITY_PIN_MISMATCH"):
+                adapter.editor_pin_from_bytes(raw)
+
     def test_insufficient_cleanup_budget_rejects_before_launch(self):
         with patch.object(adapter, "run_bridge") as launch:
             with self.assertRaisesRegex(RuntimeError, "ASHEN_OPERATION_TIMEOUT"):
@@ -190,6 +277,8 @@ class SourceReadback(unittest.TestCase):
                     result = self.unity_sha
                 elif command[-3:] == ["remote", "get-url", "origin"]:
                     result = adapter.REPO
+                elif command[-2:] == ["show", f"{self.unity_sha}:ProjectSettings/ProjectVersion.txt"]:
+                    result = "m_EditorVersion: 6000.6.8f1\n"
                 else:
                     self.assertIn("--porcelain=v1", command)
                     result = ""
