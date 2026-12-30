@@ -97,6 +97,54 @@ jobs:
           q=query(['docker','exec','sovereign-chatgpt-mcp','python','-c',probe],timeout=20)
           try:result['mcpProbe']=json.loads(q['value']) if q['exit']==0 else {'exit':q['exit']}
           except (TypeError,ValueError):result['mcpProbe']={'invalid':True}
+          # Read only exact container, installed compose and boot metadata; do not emit any environment values except immutable image references.
+          import hashlib
+          from pathlib import Path
+          def jsonquery(args):
+              q=query(args)
+              if q['exit']!=0:return None
+              try:return json.loads(q['value'])
+              except (ValueError,TypeError):return None
+          def filehash(path):
+              p=Path(path)
+              if not p.is_file() or p.is_symlink():return None
+              return hashlib.sha256(p.read_bytes()).hexdigest()
+          def pinned_image(path):
+              try:
+                  for line in Path(path).read_text().splitlines():
+                      if line.startswith('SOVEREIGN_MCP_IMAGE='):
+                          value=line.split('=',1)[1].strip().strip('"').strip("'")
+                          if re.fullmatch(r'ghcr\.io/[a-zA-Z0-9._/-]+@sha256:[0-9a-f]{64}',value):return value
+                          return 'not-immutable-ghcr'
+              except OSError:return None
+          name='sovereign-chatgpt-mcp'
+          details=jsonquery(['docker','inspect',name])
+          if details:
+              c=details[0];cfg=c.get('Config',{});host=c.get('HostConfig',{})
+              result['mcpConfig']={'id':c.get('Id'),'imageRef':cfg.get('Image'),'networkMode':host.get('NetworkMode'),
+                 'groupAdd':host.get('GroupAdd'),'portBindings':host.get('PortBindings'),
+                 'composeProject':cfg.get('Labels',{}).get('com.docker.compose.project'),
+                 'composeWorkingDir':cfg.get('Labels',{}).get('com.docker.compose.project.working_dir'),
+                 'composeConfigFiles':cfg.get('Labels',{}).get('com.docker.compose.project.config_files'),
+                 'envNames':sorted(v.split('=',1)[0] for v in cfg.get('Env',[])),
+                 'mounts':[{'source':v.get('Source'),'destination':v.get('Destination'),'rw':v.get('RW')} for v in c.get('Mounts',[])],
+                 'capsDrop':host.get('CapDrop'),'securityOpt':host.get('SecurityOpt'),'restartPolicy':host.get('RestartPolicy')}
+          result['installedCompose']={'sha256':filehash('/opt/sovereign-chatgpt-tools/docker-compose.yml'),
+              'pinnedImage':pinned_image('/opt/sovereign-chatgpt-tools/runtime.env'),
+              'envPinnedImage':pinned_image('/opt/sovereign-chatgpt-tools/.env')}
+          rows=query(['docker','image','ls','--format','{{.Repository}} {{.Tag}} {{.ID}} {{.Digest}}'])
+          result['cachedMcpImages']=[]
+          if rows['exit']==0:
+              for line in rows['value'].splitlines():
+                  if 'sovereign-chatgpt-mcp' not in line:continue
+                  parts=line.split()
+                  if len(parts)!=4:continue
+                  repo,tag,i,digest=parts
+                  revision=query(['docker','image','inspect','--format','{{index .Config.Labels "org.opencontainers.image.revision"}}',i])
+                  result['cachedMcpImages'].append({'repo':repo,'tag':tag,'id':i,'digest':digest,'revision':revision['value']})
+          result['expectedNetworks']={n:query(['docker','network','inspect','--format','{{.Name}}',n]) for n in ('supabase_default','sovereign-mcp-auth-internal')}
+          result['relatedUnitFiles']=query(['systemctl','list-unit-files','--no-pager','sovereign*'])
+          result['relatedContainers']=query(['docker','ps','-a','--filter','name=sovereign-chatgpt','--format','{{.Names}} {{.Image}} {{.Status}}'])
           print(json.dumps(result,sort_keys=True))
           PY
           python3 -m json.tool diagnostic.json
