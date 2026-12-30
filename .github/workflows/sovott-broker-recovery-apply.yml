@@ -1,0 +1,180 @@
+name: Sovott restore installed MCP container
+on:
+  push:
+    branches: [fix/sovott-broker-recovery-20261230]
+    paths: [.github/workflows/sovott-broker-recovery-apply.yml]
+permissions:
+  contents: read
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST || secrets.SSH_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER || secrets.SSH_USER }}
+      VPS_PORT: ${{ secrets.VPS_SSH_PORT || secrets.SSH_PORT || '22' }}
+      SSHPASS: ${{ secrets.VPS_PASSWORD || secrets.VPS_PW || secrets.SSH_PW || secrets.SSH_PASSWORD }}
+    steps:
+      - name: Validate existing approved target
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$VPS_HOST" = "46.202.154.25"
+          test "$VPS_USER" = "root"
+          test "$VPS_PORT" = "22"
+          test -n "$SSHPASS" || { echo EXISTING_VPS_PASSWORD_SECRET_UNAVAILABLE; exit 1; }
+      - name: Install distribution SSH client
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -qq --no-install-recommends sshpass
+      - name: Restore only the installed MCP Compose service
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          printf '%s\n' '46.202.154.25 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIVZLyqUD5nlHXfk1sRA0v829TiZyxa5Bs4AS/G8eWLv' > "$RUNNER_TEMP/sovott-known-hosts"
+          sshpass -e ssh -T -p "$VPS_PORT" -o ConnectTimeout=20 -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$RUNNER_TEMP/sovott-known-hosts" -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 -o ClearAllForwardings=yes "$VPS_USER@$VPS_HOST" '/usr/bin/python3 -' > repair.json <<'PY'
+          import json, os, stat, subprocess, grp, re, hashlib, time, sys
+          from pathlib import Path
+          old_id='0b777d9d472ce41403d16f5c6bceb8b88c796f9dcc0cd16cc1c371b7750eb2a1'
+          old_digest='353d0484a6f39e2180bf2ff9d2794a48c622e0ba749e415d7414588a67d4c49b'
+          ref='ghcr.io/ouroboroscollective/sovereign-chatgpt-mcp@sha256:17a460c2095bd14269f8ac7bfc8fa10b2511b07d598d4d3a4298ec25da9657e5'
+          revision='14b991910cd7112770c12349463180794829c71f'
+          name='sovereign-chatgpt-mcp'
+          unit='sovereign-chatgpt-mcp.service'
+          backup=name+'-pre-recovery-20261230'
+          root='/opt/sovereign-chatgpt-tools'
+          compose=root+'/docker-compose.yml'
+          env={**os.environ,'SOVEREIGN_MCP_IMAGE':ref,'BROKER_GID':'998'}
+          base=['docker','compose','--project-directory',root,'-f',compose]
+          result={'schemaVersion':'sovereign.scoped-mcp-recovery.v1','mutationPerformed':False,'secretValuesReturned':False,'checks':[]}
+          def run(argv, timeout=30, use_env=None):
+              return subprocess.run(argv, capture_output=True,text=True,timeout=timeout,env=use_env)
+          def req(ok,label):
+              if not ok: raise RuntimeError(label)
+              result['checks'].append(label)
+          def read(argv,timeout=30,use_env=None):
+              p=run(argv,timeout,use_env)
+              if p.returncode:raise RuntimeError('COMMAND_FAILED:'+argv[0]+':'+argv[1])
+              return p.stdout.strip()
+          def inspect(n):
+              p=run(['docker','inspect',n])
+              return json.loads(p.stdout)[0] if p.returncode==0 else None
+          def prop(n,prop):
+              return read(['systemctl','show',n,'--property='+prop,'--value'])
+          def sock_identity():
+              p=Path('/run/sovereign-chatgpt-broker')
+              d=p.stat();s=(p/'operator.sock').stat()
+              return (d.st_uid,d.st_gid,stat.S_IMODE(d.st_mode),s.st_uid,s.st_gid,stat.S_IMODE(s.st_mode),stat.S_ISSOCK(s.st_mode),d.st_ino,s.st_ino)
+          def backend_ids():
+              return {n:inspect(n)['Id'] for n in ('sovereign-backend','sovereign-mcp-auth-proxy-sovereign-mcp-auth-proxy-1')}
+          def compose_config():
+              return json.loads(read(base+['config','--format','json'],use_env=env))
+          old_disabled=False;old_stopped=False;renamed=False;new_id=None
+          before_ids={};before_socket=None
+          try:
+              before=inspect(name)
+              req(before is not None and before['Id']==old_id and before['State']['Running'] and before['HostConfig']['NetworkMode']=='host' and not before['HostConfig']['GroupAdd'] and before['Image']=='sha256:'+old_digest,'EXACT_WRONG_CONTAINER')
+              req(inspect(backup) is None,'ROLLBACK_NAME_CLEAR')
+              req(grp.getgrnam('sovereign-mcp').gr_gid==998,'HOST_GROUP_PIN')
+              before_socket=sock_identity()
+              req(before_socket[:7]==(0,998,0o770,0,998,0o660,True),'SOCKET_SECURITY_PIN')
+              req(prop('sovereign-chatgpt-broker.service','ActiveState')=='active','BROKER_ACTIVE')
+              before_ids=backend_ids()
+              req(inspect('sovereign-backend')['Config']['Labels']['org.opencontainers.image.revision']==revision,'BACKEND_REVISION_PIN')
+              req(hashlib.sha256(Path(compose).read_bytes()).hexdigest()=='d8bdfee35345c3acb4bbd9bbc75018bb7d6d9a8f70599b9dbb36f1fb4c533360','INSTALLED_COMPOSE_PIN')
+              req(any(l.split('=',1)[1].strip().strip(chr(34)).strip(chr(39))==ref for l in (Path(root)/'runtime.env').read_text().splitlines() if l.startswith('SOVEREIGN_MCP_IMAGE=')),'INSTALLED_RUNTIME_PIN')
+              start=prop(unit,'ExecStart');stop=prop(unit,'ExecStop')
+              req(prop(unit,'UnitFileState')=='enabled' and old_digest in start and 'docker run' in start and name in start and re.search(r'--(?:network|net)(?:=|\s+)host\b',start) is not None,'PROVEN_OBSOLETE_BOOT_UNIT')
+              req('docker' in stop and re.search(r'\bstop\b',stop) is not None and name in stop and not any(x in stop for x in ('docker rm','compose','prune','reboot','systemctl')),'SCOPED_LEGACY_STOP')
+              dependencies={key:prop(unit,key).split() for key in ('RequiredBy','BoundBy','PartOf','ConsistsOf','WantedBy')}
+              result['legacyReverseDependencies']=dependencies
+              req(not any(dependencies[k] for k in ('RequiredBy','BoundBy','PartOf','ConsistsOf')) and set(dependencies['WantedBy'])<={'multi-user.target'},'NO_OTHER_UNIT_DEPENDENCY')
+              # ExecStopPost must not contain a separate or unreviewed host action.
+              post=prop(unit,'ExecStopPost')
+              req(not post or ('docker' in post and name in post and not any(x in post for x in ('prune','reboot','systemctl','compose'))),'SCOPED_STOP_POST')
+              spec=compose_config();svc=spec['services'][name]
+              req(set(spec['services'])=={name} and svc['image']==ref and svc['group_add']==['998'] and set(svc['networks'])=={'sovereign_mcp_auth_internal','supabase_default'} and svc['cap_drop']==['ALL'] and svc['security_opt']==['no-new-privileges:true'] and svc['ports'][0]['host_ip']=='127.0.0.1' and str(svc['ports'][0]['published'])=='8090' and svc['restart']=='unless-stopped','EXACT_COMPOSE_CONTRACT')
+              req(all(run(['docker','network','inspect',n]).returncode==0 for n in ('supabase_default','sovereign-mcp-auth-internal')),'NETWORKS_EXIST')
+              # Pull solely already-installed, published immutable revision before any service change.
+              import shutil
+              req(shutil.disk_usage('/var/lib/docker').free>6*1024**3,'DISK_SPACE_FOR_PINNED_IMAGE')
+              pull=run(['docker','pull',ref],timeout=600)
+              req(pull.returncode==0,'VERIFIED_PIN_PULL')
+              image=json.loads(read(['docker','image','inspect',ref]))[0]
+              req(image['Config']['Labels']['org.opencontainers.image.revision']==revision and ref in image.get('RepoDigests',[]),'IMMUTABLE_IMAGE_REVISION')
+              result['newImageId']=image['Id']
+              req(inspect(name)['Id']==old_id and backend_ids()==before_ids and sock_identity()==before_socket,'FRESH_PRE_MUTATION_CAS')
+              # Stop and disable only the proven stale standalone launcher. No permissions changed.
+              req(run(['systemctl','disable',unit],timeout=30).returncode==0,'LEGACY_BOOT_DISABLED')
+              old_disabled=True;result['mutationPerformed']=True
+              req(run(['systemctl','stop',unit],timeout=65).returncode==0,'LEGACY_STOPPED')
+              old_stopped=True
+              remains=inspect(name)
+              if remains is not None:
+                  req(remains['Id']==old_id and not remains['State']['Running'],'EXACT_STOPPED_ORIGINAL')
+                  req(run(['docker','rename',name,backup]).returncode==0,'ORIGINAL_RETAINED_FOR_ROLLBACK')
+                  renamed=True
+                  req(run(['docker','update','--restart=no',backup]).returncode==0,'BACKUP_AUTOSTART_DISABLED')
+              req(inspect(name) is None,'EXACT_NAME_AVAILABLE')
+              req(run(base+['up','-d','--no-deps','--no-build','--pull','never',name],timeout=180,use_env=env).returncode==0,'RESTORED_EXISTING_COMPOSE')
+              candidate=inspect(name);req(candidate is not None and candidate['Id']!=old_id,'NEW_CONTAINER_IDENTIFIED');new_id=candidate['Id']
+              req(candidate['Image']==image['Id'] and candidate['HostConfig']['GroupAdd']==['998'] and set(candidate['NetworkSettings']['Networks'])=={'supabase_default','sovereign-mcp-auth-internal'} and candidate['HostConfig']['CapDrop']==['ALL'] and candidate['HostConfig']['SecurityOpt']==['no-new-privileges:true'],'NEW_SECURITY_AND_NETWORK')
+              probe="""import os,socket,json
+          p='/run/sovereign-chatgpt-broker/operator.sock'
+          out={'groups':os.getgroups(),'socketWritable':os.access(p,os.W_OK),'dns':False,'backendTcp':False}
+          try:
+           out['dns']=bool(socket.getaddrinfo('sovereign-backend',8787,type=socket.SOCK_STREAM))
+           with socket.create_connection(('sovereign-backend',8787),timeout=4):out['backendTcp']=True
+          except OSError:pass
+          print(json.dumps(out))
+          """
+              healthy=False
+              for _ in range(25):
+                  x=run(['docker','exec',name,'python','-c',probe],timeout=10)
+                  try: v=json.loads(x.stdout) if x.returncode==0 else {}
+                  except ValueError:v={}
+                  if 998 in v.get('groups',[]) and v.get('socketWritable') is True and v.get('dns') is True and v.get('backendTcp') is True:
+                      health=run(['docker','exec',name,'python','/app/mcp_protocol_health.py','--url','http://127.0.0.1:8090/mcp','--timeout-seconds','5'],timeout=12)
+                      if health.returncode==0:
+                          result['probe']=v
+                          h=json.loads(health.stdout);result['protocol']={'ok':h.get('ok'),'status':h.get('status'),'server':h.get('server')}
+                          healthy=h.get('ok') is True
+                          if healthy:break
+                  time.sleep(2)
+              req(healthy,'REAL_MCP_PROTOCOL_BROKER_AND_BACKEND_CONNECTIVITY')
+              req(backend_ids()==before_ids and sock_identity()==before_socket,'OTHER_SERVICES_SOCKET_UNCHANGED')
+              req(prop(unit,'UnitFileState')=='disabled' and prop(unit,'ActiveState')=='inactive','STALE_BOOT_LAUNCHER_DISABLED')
+              result.update({'ok':True,'status':'SCOPED_MCP_RESTORED','newId':new_id,'oldContainerRetained':renamed,'backendAndProxyUnchanged':True})
+          except Exception as error:
+              result['ok']=False;result['status']='SCOPED_REPAIR_FAILED';result['failure']=str(error).splitlines()[0][:180]
+              if old_disabled:
+                  # Roll back only the task-owned replacement and restore the original service path.
+                  try:
+                      n=inspect(name)
+                      if n and n['Id']!=old_id:
+                          req(n.get('Config',{}).get('Image')==ref and n.get('Config',{}).get('Labels',{}).get('com.docker.compose.project')=='sovereign-chatgpt-tools','ROLLBACK_NEW_IDENTITY')
+                          req(run(['docker','rm','-f',n['Id']],timeout=45).returncode==0,'ROLLBACK_TASK_CONTAINER_REMOVED')
+                      if renamed and inspect(backup) is not None:
+                          req(inspect(backup)['Id']==old_id and inspect(name) is None,'ROLLBACK_ORIGINAL_IDENTITY')
+                          req(run(['docker','rename',backup,name]).returncode==0,'ROLLBACK_ORIGINAL_NAME')
+                          req(run(['docker','update','--restart=unless-stopped',name]).returncode==0,'ROLLBACK_RESTART_POLICY')
+                      req(run(['systemctl','enable',unit]).returncode==0,'ROLLBACK_ORIGINAL_UNIT_ENABLED')
+                      if old_stopped:
+                          req(run(['systemctl','start','--no-block',unit]).returncode==0,'ROLLBACK_ORIGINAL_UNIT_START_REQUESTED')
+                      result['rollbackRequested']=True
+                  except Exception as e:result['rollbackError']=str(e).splitlines()[0][:180]
+          print(json.dumps(result,sort_keys=True))
+          PY
+          python3 -m json.tool repair.json
+          python3 -c 'import json; assert json.load(open("repair.json"))["ok"] is True'
+      - name: Preserve scoped repair receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sovott-scoped-mcp-recovery
+          path: repair.json
+          retention-days: 7
