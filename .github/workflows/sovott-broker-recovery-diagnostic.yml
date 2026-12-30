@@ -1,0 +1,108 @@
+name: Sovott broker and backend recovery diagnostic
+on:
+  push:
+    branches: [fix/sovott-broker-recovery-20261230]
+    paths: [.github/workflows/sovott-broker-recovery-diagnostic.yml]
+permissions:
+  contents: read
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    environment: production
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST || secrets.SSH_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER || secrets.SSH_USER }}
+      VPS_PORT: ${{ secrets.VPS_SSH_PORT || secrets.SSH_PORT || '22' }}
+      SSHPASS: ${{ secrets.VPS_PASSWORD || secrets.VPS_PW || secrets.SSH_PW || secrets.SSH_PASSWORD }}
+    steps:
+      - name: Validate existing approved target
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$VPS_HOST" = "46.202.154.25"
+          test "$VPS_USER" = "root"
+          test "$VPS_PORT" = "22"
+          test -n "$SSHPASS" || { echo EXISTING_VPS_PASSWORD_SECRET_UNAVAILABLE; exit 1; }
+      - name: Install distribution SSH client
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -qq --no-install-recommends sshpass
+      - name: Read broker, container and DNS evidence
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          printf '%s\n' '46.202.154.25 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIVZLyqUD5nlHXfk1sRA0v829TiZyxa5Bs4AS/G8eWLv' > "$RUNNER_TEMP/sovott-known-hosts"
+          sshpass -e ssh -T -p "$VPS_PORT" -o ConnectTimeout=20 -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$RUNNER_TEMP/sovott-known-hosts" -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 -o ClearAllForwardings=yes "$VPS_USER@$VPS_HOST" '/usr/bin/python3 -' > diagnostic.json <<'PY'
+          import json, os, stat, subprocess, grp, re
+          def query(args, timeout=12):
+              p = subprocess.run(args, text=True, capture_output=True, timeout=timeout)
+              return {'exit':p.returncode,'value':p.stdout.strip() if p.returncode==0 else None}
+          def metadata(path):
+              try:
+                  s=os.stat(path, follow_symlinks=False)
+                  return {'uid':s.st_uid,'gid':s.st_gid,'mode':oct(stat.S_IMODE(s.st_mode)),
+                          'socket':stat.S_ISSOCK(s.st_mode),'directory':stat.S_ISDIR(s.st_mode),'device':s.st_dev,'inode':s.st_ino}
+              except OSError as e: return {'errno':e.errno}
+          def status(name):
+              return query(['systemctl','show',name,'--property=ActiveState,SubState,UnitFileState,MainPID,Result,ActiveEnterTimestamp,User,Group,RuntimeDirectoryMode'])
+          def identity(name):
+              template='{{json .State.Status}} {{json .HostConfig.GroupAdd}} {{json .Config.User}} {{json .Image}} {{json .NetworkSettings.Networks}}'
+              r=query(['docker','inspect','--format','{{json .State.Status}}',name])
+              if r['exit']!=0:return {'present':False}
+              fields={'status':'{{json .State.Status}}','groups':'{{json .HostConfig.GroupAdd}}','user':'{{json .Config.User}}',
+                      'image':'{{json .Image}}','revision':'{{json (index .Config.Labels "org.opencontainers.image.revision")}}',
+                      'started':'{{json .State.StartedAt}}',
+                      'networks':'{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}'}
+              out={'present':True}
+              for k,v in fields.items():
+                  item=query(['docker','inspect','--format',v,name])
+                  if item['exit']==0:
+                      if k=='networks':out[k]=sorted(item['value'].split())
+                      else:
+                          try:out[k]=json.loads(item['value'])
+                          except ValueError:out[k]=None
+              return out
+          d='/run/sovereign-chatgpt-broker';sock=d+'/operator.sock'
+          try:gid=grp.getgrnam('sovereign-mcp').gr_gid
+          except KeyError:gid=None
+          result={'schemaVersion':'sovereign.sovott-recovery-readonly.v1',
+              'mutationPerformed':False,'secretValuesReturned':False,'boot':query(['uptime','-s']),
+              'hostGroupGid':gid,'hostRuntimeDir':metadata(d),'hostSocket':metadata(sock),
+              'units':{n:status(n) for n in ('sovereign-chatgpt-broker.service','sovereign-chatgpt-command-worker.service','sovereign-openai-tunnel.service','docker.service')},
+              'containers':{n:identity(n) for n in ('sovereign-chatgpt-mcp','sovereign-backend','sovereign-mcp-auth-proxy-sovereign-mcp-auth-proxy-1')}}
+          probe="""import os,stat,socket,json
+          d='/run/sovereign-chatgpt-broker'
+          def meta(p):
+              try:
+                  s=os.stat(p,follow_symlinks=False);return {'uid':s.st_uid,'gid':s.st_gid,'mode':oct(stat.S_IMODE(s.st_mode)),'device':s.st_dev,'inode':s.st_ino,'socket':stat.S_ISSOCK(s.st_mode)}
+              except OSError as e:return {'errno':e.errno}
+          def dns():
+              try:
+                  records=socket.getaddrinfo('sovereign-backend',8787,type=socket.SOCK_STREAM)
+                  return {'resolved':bool(records)}
+              except OSError as e:return {'resolved':False,'errno':e.errno}
+          def tcp():
+              try:
+                  with socket.create_connection(('sovereign-backend',8787),timeout=4):return {'connected':True}
+              except OSError as e:return {'connected':False,'errno':e.errno}
+          def access():
+              p=d+'/operator.sock'
+              return {'readable':os.access(p,os.R_OK),'writable':os.access(p,os.W_OK),'directoryTraversable':os.access(d,os.X_OK)}
+          print(json.dumps({'uid':os.getuid(),'gid':os.getgid(),'groups':os.getgroups(),'runtimeDir':meta(d),'socket':meta(d+'/operator.sock'),'access':access(),'backendDns':dns(),'backendTcp':tcp()}))
+          """
+          q=query(['docker','exec','sovereign-chatgpt-mcp','python','-c',probe],timeout=20)
+          try:result['mcpProbe']=json.loads(q['value']) if q['exit']==0 else {'exit':q['exit']}
+          except (TypeError,ValueError):result['mcpProbe']={'invalid':True}
+          print(json.dumps(result,sort_keys=True))
+          PY
+          python3 -m json.tool diagnostic.json
+      - name: Preserve bounded diagnostic artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sovott-broker-recovery-readback
+          path: diagnostic.json
+          retention-days: 3
