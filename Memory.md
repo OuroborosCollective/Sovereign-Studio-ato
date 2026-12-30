@@ -1421,3 +1421,7 @@ Evidence: The original 15 routing tests passed and the new subdomain cases faile
 ### 2026-12-19 — Keep the staged toolchain interpreter visible to systemd
 
 The coordinated release at `c79b36a391594f3a525b84d7dbfd9deba5dc1fe5` restored the SSH registry and a direct owner SSH shell succeeded. Both toolchain units required rollback during that release because uv selected a home-managed interpreter hidden by ProtectHome. The installer now selects an installed system Python and validates its resolved path before activation, retaining service isolation. The protected host probe reproduced exit 203 and both profiles ran Python 3.11.18. The offline locked dry run selected that interpreter. All 19 baseline deploy tests passed, both new cases failed before the patch and all 21 passed afterward. CI and the next signed deployment readback remain separate.
+
+## 2026-12-30 · Sovott SOFA guidance
+
+Appended the Sovott-only authorization to AGENTS.md. At 10e0eca54481 the GitHub readback matched the reviewed text and retained the previous rules byte for byte. Verified anonymized findings are eligible under the account policy. Host details and core secrets stay private. Check CI and owner merge approval separately. No deployment or SOFA post.
