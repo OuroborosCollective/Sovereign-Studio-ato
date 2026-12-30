@@ -145,6 +145,32 @@ jobs:
           result['expectedNetworks']={n:query(['docker','network','inspect','--format','{{.Name}}',n]) for n in ('supabase_default','sovereign-mcp-auth-internal')}
           result['relatedUnitFiles']=query(['systemctl','list-unit-files','--no-pager','sovereign*'])
           result['relatedContainers']=query(['docker','ps','-a','--filter','name=sovereign-chatgpt','--format','{{.Names}} {{.Image}} {{.Status}}'])
+          # Check only named legacy units and the already installed Compose contract.
+          import shlex
+          def unit_provenance(n):
+              q=query(['systemctl','show',n,'--property=ActiveState,SubState,UnitFileState,MainPID,Result,ActiveEnterTimestamp,FragmentPath,DropInPaths'])
+              u=query(['systemctl','show',n,'--property=ExecStart','--value'])
+              stop=query(['systemctl','show',n,'--property=ExecStop','--value'])
+              def shape(v):
+                  return {'dockerRun':bool(re.search(r'\bdocker\s+(?:container\s+)?run\b',v)),
+                          'dockerCompose':bool(re.search(r'\bdocker\s+compose\b',v)),
+                          'namesMcp':('sovereign-chatgpt-mcp' in v),
+                          'hostNetwork':bool(re.search(r'--(?:network|net)(?:=|\s+)host\b',v)),
+                          'removesContainer':bool(re.search(r'\bdocker\s+(?:container\s+)?rm\b',v)),
+                          'mentionsOldDigest':'353d0484a6f39e2180bf2ff9d2794a48c622e0ba749e415d7414588a67d4c49b' in v,
+                          'executable':(re.search(r'path=([^ ;}]+)',v).group(1) if re.search(r'path=([^ ;}]+)',v) else None)}
+              return {'state':q,'startShape':shape(u.get('value') or ''),'stopShape':shape(stop.get('value') or '')}
+          result['bootUnits']={n:unit_provenance(n) for n in ('sovereign-chatgpt-mcp.service','sovereign-mcp.service','sovereign-chatgpt-mcp-self-update.service')}
+          ref='ghcr.io/ouroboroscollective/sovereign-chatgpt-mcp@sha256:17a460c2095bd14269f8ac7bfc8fa10b2511b07d598d4d3a4298ec25da9657e5'
+          q=query(['docker','image','inspect','--format','{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}',ref])
+          result['desiredCachedImage']=q
+          full=subprocess.run(['docker','compose','--project-directory','/opt/sovereign-chatgpt-tools','-f','/opt/sovereign-chatgpt-tools/docker-compose.yml','config','--format','json'],env={**os.environ,'SOVEREIGN_MCP_IMAGE':ref,'BROKER_GID':str(gid)},capture_output=True,text=True,timeout=25)
+          if full.returncode==0:
+              try:
+                  v=json.loads(full.stdout);service=v['services']['sovereign-chatgpt-mcp']
+                  result['desiredCompose']={'project':v.get('name'),'image':service.get('image'),'groupAdd':service.get('group_add'),'networks':sorted(service.get('networks',{})),'ports':service.get('ports'),'mounts':[{'source':x.get('source'),'target':x.get('target'),'readOnly':x.get('read_only')} for x in service.get('volumes',[])], 'securityOpt':service.get('security_opt'),'capDrop':service.get('cap_drop'),'restart':service.get('restart')}
+              except (ValueError,TypeError,KeyError):result['desiredCompose']={'invalid':True}
+          else:result['desiredCompose']={'exit':full.returncode}
           print(json.dumps(result,sort_keys=True))
           PY
           python3 -m json.tool diagnostic.json
