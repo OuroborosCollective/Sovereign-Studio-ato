@@ -622,3 +622,26 @@ def test_free_request_rejection_does_not_replay_after_repository_mutation(
     assert advanced == []
     assert result.status == "blocked"
     assert result.events[-1]["stage"] == "sovereign_executor_execution_failed"
+
+
+def test_free_route_budget_stops_even_when_more_routes_remain(pending_execution, monkeypatch):
+    # Unit-only transport double. Never contacts a provider.
+    attempts = []
+    route = {"id": "free-test", "model_id": "test"}
+    resolution = SimpleNamespace(profile_id=execution.FREE_SINGLE_AGENT_PROFILE,
+        primary_route=route, repository_execution_allowed=True)
+    monkeypatch.setattr(execution, "load_execution_resolution", lambda *a, **kw: resolution)
+    monkeypatch.setattr(execution, "route_provider_model", lambda r: r["model_id"])
+    monkeypatch.setattr(execution, "advance_free_revolver_resolution", lambda *a, **kw: resolution)
+
+    async def no_edit(*args, **kwargs):
+        attempts.append(1)
+        if len(attempts) > 3:
+            raise RuntimeError("unexpected fourth attempt")
+        return {"status": "COMPLETED"}
+
+    monkeypatch.setattr(execution, "run_free_single_agent", no_edit)
+    result = pending_execution.submit()
+    assert result.status == "blocked"
+    assert "FREE_ROUTE_ATTEMPTS_EXHAUSTED" in result.blocker
+    assert len(attempts) == 3

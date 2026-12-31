@@ -119,6 +119,20 @@ def test_actual_stage_event_is_visible_and_tampered_payload_fails_validation(dat
         read_job_runtime_evidence(database, user_id=OWNER, job_id=JOB, external_ref=CLAIM)
 
 
+@pytest.mark.parametrize("options,identity", [
+    ({}, "free_single_agent"),
+    ({"execution_mode": "free"}, "free_single_agent"),
+    ({"execution_mode": "paid"}, "paid_single_agent"),
+])
+def test_one_task_preserves_both_agent_and_role(database, options, identity):
+    task_id = create_repository_single_agent_task(
+        database, run_id=RUN, evidence_id="evidence-initial", write_confirmed=True, **options)
+    with database.cursor() as cur:
+        cur.execute("SELECT task_id, agent_id, specialist_role FROM agent_tasks WHERE run_id=%s", (RUN,))
+        assert [dict(row) for row in cur.fetchall()] == [
+            {"task_id": task_id, "agent_id": identity, "specialist_role": identity}]
+
+
 def test_actual_agent_projection_reads_persisted_paid_task_and_denies_foreign_run(database):
     task_id = create_repository_single_agent_task(database, run_id=RUN, evidence_id="evidence-initial",
         write_confirmed=True, execution_mode="paid")
@@ -152,3 +166,31 @@ def test_actual_credit_projection_uses_shipping_ledger_and_receipt_contracts(dat
     database.commit()
     with pytest.raises(ValueError, match="verification_failed"):
         read_control_surface_credits(database, user_id=OWNER)
+
+
+def test_heartbeat_does_not_extend_free_deadline(database):
+    import asyncio
+    import time
+    from backend.agent_runtime import repository_execution as execution
+
+    job = read_agent_job(database, user_id=OWNER, job_id=JOB)
+    with database.cursor() as cur:
+        cur.execute("SELECT current_schema() AS name")
+        schema = cur.fetchone()["name"]
+
+    def connect():
+        conn = psycopg2.connect(os.environ["SOVEREIGN_RUNTIME_TEST_DSN"],
+                                cursor_factory=extras.RealDictCursor, connect_timeout=5)
+        with conn.cursor() as cur:
+            cur.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+        return conn
+
+    async def never_finished():
+        await asyncio.Event().wait()
+
+    with pytest.raises(execution.RepositoryExecutionError, match="FREE_REPOSITORY_TIMEOUT"):
+        asyncio.run(execution._run_with_executor_heartbeat(
+            never_finished, get_connection=connect, job=job, run_id=RUN, claim_ref=CLAIM,
+            deadline=time.monotonic() + 0.5))
+    events = read_job_runtime_evidence(database, user_id=OWNER, job_id=JOB, external_ref=CLAIM)
+    assert len(events) == 1 and events[0]["heartbeatCurrent"] is True

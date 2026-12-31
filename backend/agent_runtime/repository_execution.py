@@ -52,7 +52,7 @@ from .revocation_closure import RevocationClosureError, require_live_permission
 from .rescue import resolve_github_head
 from .evidence_gate import EvidenceGateInput, evaluate_agent_evidence
 from .git_workspace import git_diff_check, git_diff_full
-from .job_lifecycle import create_sovereign_agent_job
+from .job_lifecycle import create_sovereign_agent_job, generate_agent_job_id
 from .repository_miha_hunt import (
     MihaCodeHuntError, run_repository_miha_code_hunt, persist_repository_miha_code_hunt,
 )
@@ -61,6 +61,7 @@ from .job_store import (
     append_agent_event,
     compare_and_swap_agent_job_external_ref,
     list_reconcilable_repository_jobs,
+    stored_job_from_row,
     mark_draft_pr_prepared,
     read_agent_job,
     update_agent_job_state,
@@ -86,6 +87,7 @@ _EXECUTOR_PREFIX: Final[str] = "sovereign-local-runner:"
 _EXECUTOR_RETRY_PREFIX: Final[str] = "sovereign-local-runner:retry:"
 _EXECUTOR_PENDING_PREFIX: Final[str] = "sovereign-local-runner:pending:submit:"
 _EXECUTOR_CLAIM_PREFIX: Final[str] = "sovereign-local-runner:claim:"
+_MAX_FREE_ROUTE_ATTEMPTS: Final[int] = 3
 _MAX_CLOSEOUT_DIFF_BYTES: Final[int] = 2_000_000
 _MAX_CLOSEOUT_CHANGED_FILES: Final[int] = 50
 _MAX_DOCUMENTATION_REGRESSION_BYTES: Final[int] = 1_000_000
@@ -101,9 +103,13 @@ _ALLOWED_REGRESSION_PREFIXES: Final[tuple[tuple[str, ...], ...]] = (
     ("pytest",),
     ("pnpm", "test"),
     ("pnpm", "run", "test"),
+    ("pnpm", "run", "type-check"),
+    ("pnpm", "run", "test:all"),
     ("pnpm", "exec", "vitest", "run"),
     ("npm", "test"),
     ("npm", "run", "test"),
+    ("npm", "run", "type-check"),
+    ("npm", "run", "test:all"),
     ("npx", "vitest", "run"),
     ("npx", "jest"),
     ("go", "test"),
@@ -208,6 +214,7 @@ def _record_repository_free_route_cooldown(
 async def _run_with_executor_heartbeat(
     invocation: Callable[[], Any], *, get_connection: ConnectionFactory,
     job: StoredSovereignAgentJob, run_id: str, claim_ref: str,
+    deadline: float | None = None,
 ) -> Any:
     def observe() -> bool:
         heartbeat_conn = get_connection()
@@ -233,7 +240,15 @@ async def _run_with_executor_heartbeat(
 
     observer = asyncio.create_task(heartbeat())
     try:
-        return await invocation()
+        if deadline is None:
+            return await invocation()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RepositoryExecutionError("FREE_REPOSITORY_DEADLINE_EXCEEDED")
+        try:
+            return await asyncio.wait_for(invocation(), timeout=remaining)
+        except asyncio.TimeoutError as exc:
+            raise RepositoryExecutionError("FREE_REPOSITORY_TIMEOUT: automatic replay stopped.") from exc
     finally:
         observer.cancel()
         try:
@@ -373,6 +388,9 @@ def _synchronize_linked_agent_run_blocked(
             task_id=task_id,
         )
     except Exception as exc:
+        rollback = getattr(conn, "rollback", None)
+        if callable(rollback):
+            rollback()
         _LOGGER.warning(
             "repository agent-run terminal synchronization failed job=%s type=%s",
             job.job_id,
@@ -671,7 +689,19 @@ def _submit_after_claim(
             learning_scope=[],
             confidence=1.0,
         )
+        # One budget for the whole Free rotation. Paid settlement owns its lifetime.
+        deadline = (time.monotonic() + _bounded_env_seconds(
+            "SOVEREIGN_REPOSITORY_FREE_TIMEOUT_SECONDS", 900, 60, 3600,
+        )) if execution_mode == "free" else None
         while True:
+            if free_route_failover_count:
+                current = read_agent_job(conn, user_id=job.user_id, job_id=job.job_id)
+                if not current or current.external_ref != claim_ref or current.status != "running":
+                    if current:
+                        return current
+                    raise RepositoryExecutionError("Repository claim readback missing.")
+                if not _require_repository_effect_authority(conn, job=current):
+                    raise RepositoryExecutionError("No current permission for another route.")
             model = route_provider_model(resolution.primary_route)
             if not model:
                 raise RepositoryExecutionError("RESOLVED_FREE_AGENT_MODEL_MISSING")
@@ -689,10 +719,13 @@ def _submit_after_claim(
                 agent_result = asyncio.run(_run_with_executor_heartbeat(
                     invocation,
                     get_connection=resolved_connection_factory, job=job, run_id=run_id, claim_ref=claim_ref,
+                    deadline=deadline,
                 ))
                 repository_summary = repository_toolset.summary()
                 mutations = list(repository_summary.get("rolesWithMutations") or [])
                 if str(agent_result.get("status") or "BLOCKED") == "COMPLETED" and not mutations:
+                    if free_route_failover_count + 1 >= _MAX_FREE_ROUTE_ATTEMPTS:
+                        raise RepositoryExecutionError("FREE_ROUTE_ATTEMPTS_EXHAUSTED: no verified change.")
                     next_resolution = (
                         advance_free_revolver_resolution(
                             resolution,
@@ -733,6 +766,8 @@ def _submit_after_claim(
                     # Never replay a model turn after a repository mutation may
                     # already have happened; exactly-once effects outrank failover.
                     raise
+                if free_route_failover_count + 1 >= _MAX_FREE_ROUTE_ATTEMPTS:
+                    raise RepositoryExecutionError("FREE_ROUTE_ATTEMPTS_EXHAUSTED: automatic replay stopped.") from exc
                 failed_route_id = str(resolution.primary_route.get("id") or "")
                 next_resolution = advance_free_revolver_resolution(
                     resolution,
@@ -910,6 +945,67 @@ def _bind_repository_execution_permission(
     ))
 
 
+def _reserve_repository_submission(
+    conn: Any, user_id: str, payload: dict[str, Any],
+) -> tuple[StoredSovereignAgentJob | None, SovereignAgentEvent]:
+    """Bind the normalized intent to the existing job row before any workspace.
+
+    The first create_agent_job_record commit publishes the binding and releases
+    the transaction lock together. Concurrent requests never start a second
+    clone. No session locks, new queue, or user-supplied workspace identity.
+    """
+    digest = canonical_sha256({"owner": str(uuid.UUID(user_id)), "request": payload})
+    marker = SovereignAgentEvent(stage="repository_submission_bound", level="info", message=digest)
+    if getattr(conn, "autocommit", False):
+        raise RepositoryExecutionError("Repository admission requires a transaction.")
+    with conn.cursor() as cur:
+        lock_key = int.from_bytes(bytes.fromhex(digest[:16]), "big", signed=True)
+        cur.execute("SELECT pg_try_advisory_xact_lock(%s::bigint) AS acquired", (lock_key,))
+        if not cur.fetchone()["acquired"]:
+            raise RepositoryExecutionError("Repository submission in progress. Read back the existing job.")
+        cur.execute(
+            """
+            SELECT * FROM sovereign_agent_jobs
+            WHERE user_id = %s::uuid
+              AND executor = 'sovereign-local-runner'
+              AND (
+                status IN ('queued','provisioning','running','validating','waiting-for-user')
+                OR (status IN ('blocked','failed') AND updated_at >= NOW() - INTERVAL '12 hours')
+                OR (status = 'completed' AND updated_at >= NOW() - INTERVAL '1 minute')
+              )
+              AND events @> jsonb_build_array(jsonb_build_object('stage', %s::text, 'message', %s::text))
+            ORDER BY created_at DESC, job_id DESC LIMIT 1
+            """,
+            (user_id, marker.stage, marker.message),
+        )
+        row = cur.fetchone()
+    if row:
+        conn.commit()
+        return stored_job_from_row(row), marker
+    return None, marker
+
+
+def _block_interrupted_job(
+    conn: Any, *, user_id: str, job_id: str, expected_ref: str | None, stage: str, exc: Exception,
+) -> StoredSovereignAgentJob:
+    """Close a broken handoff without replaying effects or overwriting cancellation."""
+    conn.rollback()
+    with conn.cursor() as cur:
+        cur.execute(
+            """SELECT * FROM sovereign_agent_jobs
+               WHERE user_id = %s::uuid AND job_id = %s FOR UPDATE""", (user_id, job_id),
+        )
+        row = cur.fetchone()
+    if not row:
+        conn.rollback()
+        raise RepositoryExecutionError("Repository submission was not persisted.") from exc
+    job = stored_job_from_row(row)
+    if job.status not in {"queued", "provisioning", "running", "validating"} or job.external_ref != expected_ref:
+        conn.commit()
+        return job
+    return _block_job(conn, job, f"{stage}: {type(exc).__name__}. Automatic replay stopped.", stage)
+
+
 def start_repository_execution(
     conn: Any,
     *,
@@ -936,9 +1032,30 @@ def start_repository_execution(
             str(payload.get("repoUrl") or "").strip(),
             str(payload.get("branch") or "main").strip() or "main",
         )
+    existing, marker = _reserve_repository_submission(conn, user_id, payload)
+    if existing is not None:
+        return existing
+    job_id = generate_agent_job_id()
+    try:
+        return _provision_repository_submission(
+            conn, user_id=user_id, job_id=job_id, payload=payload, marker=marker, workspace_root=workspace_root,
+        )
+    except Exception as exc:
+        return _block_interrupted_job(
+            conn, user_id=user_id, job_id=job_id, expected_ref=None,
+            stage="repository_admission_interrupted", exc=exc,
+        )
+
+
+def _provision_repository_submission(
+    conn: Any, *, user_id: str, job_id: str, payload: dict[str, Any],
+    marker: SovereignAgentEvent, workspace_root: Path | None,
+) -> StoredSovereignAgentJob:
     lifecycle = create_sovereign_agent_job(
         conn,
         user_id=user_id,
+        job_id=job_id,
+        submission_events=(marker,),
         payload=payload,
         workspace_root=workspace_root,
         provision_workspace=True,
@@ -983,8 +1100,12 @@ def start_repository_execution(
         )
         miha_digest = persist_repository_miha_code_hunt(conn, job_id=job.job_id, receipt=miha_receipt)
     except Exception as exc:
+        conn.rollback()
+        code = str(exc) if isinstance(exc, MihaCodeHuntError) else ""
+        if not re.fullmatch(r"MIHA_[A-Z_]{1,80}", code):
+            code = type(exc).__name__
         return _block_job(conn, job,
-            f"MIHA_PREEXECUTION_NOT_VERIFIED: {type(exc).__name__}",
+            f"MIHA_PREEXECUTION_NOT_VERIFIED: {code}",
             "miha_preexecution_blocked")
     append_agent_event(conn, job.job_id, SovereignAgentEvent(
         stage="miha_preexecution_verified", level="success",
@@ -1034,7 +1155,17 @@ def _submit_pending_repository_job(
         new_ref=claim_ref,
     ):
         return read_agent_job(conn, user_id=job.user_id, job_id=job.job_id) or job
-    claimed = read_agent_job(conn, user_id=job.user_id, job_id=job.job_id) or job
+    try:
+        claimed = read_agent_job(conn, user_id=job.user_id, job_id=job.job_id)
+        if claimed is None:
+            raise RepositoryExecutionError("Claimed repository job is missing.")
+    except Exception as exc:
+        return _block_interrupted_job(
+            conn, user_id=job.user_id, job_id=job.job_id, expected_ref=claim_ref,
+            stage="repository_claim_readback_interrupted", exc=exc,
+        )
+    if claimed.status != "running" or claimed.external_ref != claim_ref:
+        return claimed
     try:
         return _submit_after_claim(
             conn,
@@ -1061,15 +1192,28 @@ def _safe_regression_commands(recommended: object) -> tuple[str, ...]:
     text = str(recommended or "").strip()
     if not text:
         return ()
-    candidates = [segment.strip() for segment in text.split("&&") if segment.strip()]
-    selected: list[str] = []
+    candidates = [segment.strip() for segment in text.split("&&")]
     for candidate in candidates:
         tokens = candidate.split()
-        if not tokens or any(token in _SHELL_CONTROL_TOKENS for token in tokens):
-            continue
-        if any(tuple(tokens[: len(prefix)]) == prefix for prefix in _ALLOWED_REGRESSION_PREFIXES):
-            selected.append(candidate)
-    return tuple(selected)
+        if (not tokens or any(token in _SHELL_CONTROL_TOKENS for token in tokens)
+                or not any(tuple(tokens[:len(prefix)]) == prefix for prefix in _ALLOWED_REGRESSION_PREFIXES)):
+            raise RepositoryExecutionError("Regression plan contains an unsupported command. No partial run.")
+    return tuple(candidates)
+
+
+def _has_passing_tests(output: str) -> bool:
+    """Require a positive test count, separate from a successful type check or process exit."""
+    text = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    return bool(re.search(
+        r"(?im)^(?:"
+        r"\s*(?:=+\s*)?(?:\d+ (?:skipped|deselected|xfailed), )*[1-9]\d* passed\b"
+        r"|\s*Tests:?\s+(?:[^\n]*?\s)?[1-9]\d* passed\b"
+        r"|# pass [1-9]\d*\s*$"
+        r"|ok\s+\S+\s+(?:[0-9.]+s|\(cached\))\s*$"
+        r"|test result: ok\. [1-9]\d* passed; 0 failed"
+        r"|SOVEREIGN_(?:VITEST_SUMMARY|FRONTEND_GATE_STAGE) [^\n]*\bfailed=0 passed=[1-9]\d*\b"
+        r")", text,
+    ))
 
 
 def _documentation_only_changed_files(changed_files: object) -> tuple[str, ...] | None:
@@ -1236,40 +1380,35 @@ def _closeout_repository_job(
             )
         test_outputs.append(documentation_summary)
     else:
-        commands = _safe_regression_commands(
-            janitor.metadata.get("recommendedTestCommand") if isinstance(janitor.metadata, dict) else None
-        )
-        if commands:
-            for command in commands:
-                test_result = run_agent_job_tool(
-                    job,
-                    "test",
-                    {"command": command, "timeout": 600, "verbose": True},
-                    workspace_root,
-                )
-                if test_result.status != "done":
-                    return _block_job(
-                        conn,
-                        job,
-                        test_result.blocker or test_result.error or f"Regression failed: {command}",
-                        "repository_closeout_regression_blocked",
-                    )
-                test_outputs.append(f"{command}: {str(test_result.output or 'passed')[:1200]}")
-        else:
-            test_result = run_agent_job_tool(
-                job,
-                "test",
-                {"timeout": 600, "verbose": True},
-                workspace_root,
+        try:
+            commands = _safe_regression_commands(
+                janitor.metadata.get("recommendedTestCommand") if isinstance(janitor.metadata, dict) else None
             )
-            if test_result.status != "done":
+        except RepositoryExecutionError as exc:
+            return _block_job(conn, job, str(exc), "repository_closeout_regression_blocked")
+        tests_observed = False
+        for command in commands or ("",):
+            parameters = {"timeout": 600, "verbose": True}
+            if command:
+                parameters["command"] = command
+            test_result = run_agent_job_tool(job, "test", parameters, workspace_root)
+            label = command or "Auto-detected regression"
+            if test_result.status != "done" or test_result.exit_code != 0:
                 return _block_job(
-                    conn,
-                    job,
-                    test_result.blocker or test_result.error or "Repository regression test failed or was unavailable.",
+                    conn, job, test_result.blocker or test_result.error or f"Regression failed: {label}",
                     "repository_closeout_regression_blocked",
                 )
-            test_outputs.append(str(test_result.output or "Auto-detected regression passed.")[:2000])
+            output = str(test_result.output or "").strip()
+            if command not in {"pnpm run type-check", "npm run type-check"}:
+                if not _has_passing_tests(output):
+                    return _block_job(
+                        conn, job, f"NO_TESTS_EXECUTED_OR_UNVERIFIED: {label}. No positive test summary.",
+                        "repository_closeout_regression_blocked",
+                    )
+                tests_observed = True
+            test_outputs.append(f"{label}: {output[-1500:]}")
+        if not tests_observed:
+            return _block_job(conn, job, "No test runner was verified.", "repository_closeout_regression_blocked")
 
     test_summary = sanitize_agent_text("\n".join(test_outputs), 4000)
     gate = evaluate_agent_evidence(EvidenceGateInput(
@@ -1362,14 +1501,24 @@ def reconcile_repository_execution(
         new_ref=claim_ref,
     ):
         return read_agent_job(conn, user_id=user_id, job_id=job_id) or job
-    claimed = read_agent_job(conn, user_id=user_id, job_id=job_id) or job
-    return _closeout_repository_job(
-        conn,
-        job=claimed,
-        claim_ref=claim_ref,
-        bound_ref=external_ref,
-        workspace_root=workspace_root,
-    )
+    try:
+        claimed = read_agent_job(conn, user_id=user_id, job_id=job_id)
+        if claimed is None:
+            raise RepositoryExecutionError("Claimed repository job is missing.")
+        if claimed.status != "running" or claimed.external_ref != claim_ref:
+            return claimed
+        return _closeout_repository_job(
+            conn,
+            job=claimed,
+            claim_ref=claim_ref,
+            bound_ref=external_ref,
+            workspace_root=workspace_root,
+        )
+    except Exception as exc:
+        return _block_interrupted_job(
+            conn, user_id=user_id, job_id=job_id, expected_ref=claim_ref,
+            stage="repository_closeout_interrupted", exc=exc,
+        )
 
 def recover_stalled_repository_job_from_verified_readback(
     conn: Any,
@@ -1382,7 +1531,11 @@ def recover_stalled_repository_job_from_verified_readback(
     job = read_agent_job(conn, user_id=user_id, job_id=job_id)
     if job is None:
         return None, False
-    if job.status != "blocked" or not is_repository_executor_job(job):
+    # A pending submission or an orphan claim cannot be promoted by a diff.
+    # Only the job's own completed handoff is eligible for closeout.
+    if (job.status != "blocked"
+            or job.external_ref not in {_executor_ref(job_id), _executor_ref(job_id, retry=True)}
+            or not str(job.blocker or "").startswith("SOVEREIGN_LOCAL_EXECUTION_STALLED")):
         return job, False
     status_result = run_agent_job_tool(job, "git-status", {}, workspace_root)
     if status_result.status != "done" or not status_result.changed_files:
@@ -1399,7 +1552,7 @@ def recover_stalled_repository_job_from_verified_readback(
         job_id=job_id,
         workspace_root=workspace_root,
     )
-    return recovered, True
+    return recovered, bool(recovered and recovered.status not in {"blocked", "failed"})
 
 def _close_reconciler_connection(conn: Any) -> None:
     close = getattr(conn, "close", None)

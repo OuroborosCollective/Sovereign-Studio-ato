@@ -723,8 +723,10 @@ def _start_code_repair(
             "allowAutoMerge": False,
         },
     )
-    if not job.job_id:
-        raise RuntimeError("self-healing repair job was not persisted")
+    if not job.job_id or job.status != "running" or not job.external_ref:
+        raise RuntimeError("self-healing repair job was not admitted")
+    if "self_healing_repair_job_started" in normalize_event_stages(job.events):
+        return job.job_id
     append_agent_event(connection, job.job_id, SovereignAgentEvent(
         stage="self_healing_repair_job_started",
         level="success",
@@ -773,7 +775,9 @@ def process_cag_self_healing_once(
                 )
                 for family in local_failures
             ]
-            terminal = {"READBACK_RECOVERED", "REPAIR_STARTED", "RESOLVED"}
+            # A claimed or rejected action must not become eligible again on every poll.
+            # A distinct observation receives a separate incident identity.
+            terminal = {"READBACK_RECOVERED", "REPAIR_CLAIMED", "REPAIR_BLOCKED", "REPAIR_STARTED", "RESOLVED"}
             if any(str(item.get("status") or "") in terminal for item in incidents):
                 continue
 

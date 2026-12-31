@@ -7,6 +7,7 @@ import { SovereignAdapterProvider, useSovereignAdapter } from './adapter/context
 import type { SovereignBackendAdapter } from './adapter/interface';
 import { ArchitectureModal } from './components/Architecture/ArchitectureModal';
 import { OperatorAuthModal } from './components/Auth/OperatorAuthModal';
+import { RepositoryRejected } from './adapter/repository-bound-adapter';
 import { ChatSurface } from './components/ChatSurface/ChatSurface';
 import { CyborgOcularMatrix } from './components/CyborgOcularMatrix/CyborgOcularMatrix';
 import { IntegrationModal } from './components/IntegrationPlus/IntegrationModal';
@@ -119,6 +120,7 @@ function Dashboard() {
     publishError,
   } = useSovereignJob(activeRunId);
   const singleAgentRun = useSingleAgentRun();
+  const submitting = React.useRef(false);
   const { submitInteraction, isSubmitting: isInteracting } = useOwnerInteraction(activeRunId);
 
   const [messages, setMessages] = useState<ChatMessage[]>([{
@@ -229,7 +231,7 @@ function Dashboard() {
     });
   }, [job?.draftPR, job?.phase]);
 
-  const currentPhase = job?.phase ?? fsmState.currentPhase;
+  const currentPhase = singleAgentRun.isPending ? 'DISPATCHING' : job?.phase ?? fsmState.currentPhase;
   const publishFailure = publishError instanceof Error ? publishError.message : prepareError instanceof Error ? prepareError.message : undefined;
 
   const submitMission = async (mission: string) => {
@@ -245,6 +247,9 @@ function Dashboard() {
       return;
     }
 
+    if (submitting.current) return;
+    submitting.current = true;
+    setSessionRestoreAttempted(true);
     dispatchFsm({ type: 'SUBMIT_ORDER', payload: { objective: mission } });
     setMessages((current) => [...current, { id: `owner-${Date.now()}`, role: 'human', sender: 'HUMAN', content: mission, timestamp: new Date().toISOString() }]);
     try {
@@ -260,8 +265,11 @@ function Dashboard() {
       }]);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      if (error instanceof RepositoryRejected) setActiveRunId(error.jobId);
       dispatchFsm({ type: 'EXECUTION_FAILED', payload: { error: message } });
       setMessages((current) => [...current, { id: `failed-${Date.now()}`, role: 'system', sender: 'SYSTEM', content: `EXECUTION START FAILED :: ${message}`, timestamp: new Date().toISOString() }]);
+    } finally {
+      submitting.current = false;
     }
   };
 
@@ -302,8 +310,9 @@ function Dashboard() {
       messages={messages}
       onSendMessage={submitMission}
       jobPhase={currentPhase}
-      activeJob={job}
-      onAbortJob={activeRunId ? handleAbortActiveJob : undefined}
+      activeJob={singleAgentRun.isPending ? undefined : job}
+      jobReadbackError={readbackError instanceof Error ? readbackError.message : undefined}
+      onAbortJob={activeRunId && !singleAgentRun.isPending ? handleAbortActiveJob : undefined}
       isAborting={isAborting}
       abortError={abortError instanceof Error ? abortError.message : undefined}
       onTypingStateChange={setIsTyping}
