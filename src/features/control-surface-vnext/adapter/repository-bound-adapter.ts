@@ -23,6 +23,23 @@ function stringValue(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
+/** A repository POST can commit even if the caller times out. Never retry a write. */
+function boundedFetch(fetcher: typeof fetch): typeof fetch {
+  return (input, init) => {
+    const isPost = init?.method === 'POST';
+    const isStart = isPost && String(input).endsWith('/api/user/agent/repository/run');
+    if (init?.signal || (isPost && !isStart)) return fetcher(input, init);
+    const signal = AbortSignal.timeout(isStart ? 180_000 : 20_000);
+    return fetcher(input, { ...init, signal });
+  };
+}
+
+export class RepositoryRejected extends Error {
+  constructor(readonly jobId: string, reason: string) {
+    super(`Repository job ${jobId} rejected. ${reason}`);
+  }
+}
+
 const RESUMABLE_REPOSITORY_STATUSES = new Set(['running', 'validating']);
 
 function isResumableRepositoryRun(candidate: JsonRecord): boolean {
@@ -71,6 +88,7 @@ export function buildRepositoryBoundRunRequest(
 export class SovereignProductionAdapter extends SovereignProductionAdapterBase {
   private readonly repositoryConfig: SovereignAgentConfig;
   private readonly repositoryFetcher: typeof fetch;
+  private readonly submitting = new Map<string, Promise<{ jobId: string }>>();
 
   constructor(
     fetcher: typeof fetch = globalThis.fetch.bind(globalThis),
@@ -81,8 +99,9 @@ export class SovereignProductionAdapter extends SovereignProductionAdapterBase {
       deploymentMode: 'sovereign-agent-backend',
       agentApiUrl: config.agentApiUrl,
     });
-    super(fetcher, repositoryConfig);
-    this.repositoryFetcher = fetcher;
+    const bounded = boundedFetch(fetcher);
+    super(bounded, repositoryConfig);
+    this.repositoryFetcher = bounded;
     this.repositoryConfig = repositoryConfig;
   }
 
@@ -151,6 +170,24 @@ export class SovereignProductionAdapter extends SovereignProductionAdapterBase {
   ): Promise<{ jobId: string }> {
     if (!this.repositoryConfig.ready) throw new Error(this.repositoryConfig.reason);
     const payload = buildRepositoryBoundRunRequest(prompt, 'single', executionMode);
+    const body = JSON.stringify(payload);
+    const active = this.submitting.get(body);
+    if (active) return active;
+    const pending = this.submitOnce(body).catch((error: unknown) => {
+      if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+        throw new Error('Submission timed out. The job state is unknown. Check the persisted jobs before sending again.');
+      }
+      throw error;
+    });
+    this.submitting.set(body, pending);
+    try {
+      return await pending;
+    } finally {
+      this.submitting.delete(body);
+    }
+  }
+
+  private async submitOnce(request: string): Promise<{ jobId: string }> {
     const response = await this.repositoryFetcher(
       endpoint(this.repositoryConfig.agentApiUrl, '/api/user/agent/repository/run'),
       {
@@ -160,17 +197,31 @@ export class SovereignProductionAdapter extends SovereignProductionAdapterBase {
           Accept: 'application/json',
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify(payload),
+        body: request,
       },
     );
-    const body: unknown = await response.json().catch(() => null);
+    const body: unknown = await response.json().catch((error: unknown) => {
+      if (error instanceof SyntaxError) return null;
+      throw error;
+    });
     const record = isRecord(body) ? body : {};
     const nestedJob = isRecord(record.job) ? record.job : undefined;
-    const jobId = stringValue(record.jobId) || stringValue(nestedJob?.jobId);
-    if (jobId) return { jobId };
-    const reason = stringValue(record.reason)
-      || stringValue(record.error)
-      || stringValue(record.blocker);
-    throw new Error(reason || `Sovereign repository execution failed with HTTP ${response.status}.`);
+    const outerId = stringValue(record.jobId);
+    const innerId = stringValue(nestedJob?.jobId);
+    if (outerId && innerId && outerId !== innerId) throw new Error('Repository job identity mismatch.');
+    const jobId = outerId || innerId;
+    const status = stringValue(nestedJob?.status)?.toLowerCase();
+    const reason = stringValue(nestedJob?.blocker) || stringValue(record.reason)
+      || stringValue(record.error) || stringValue(record.blocker)
+      || `Repository response HTTP ${response.status} (${status ?? 'unknown state'}).`;
+    if (!jobId || !/^agent-[A-Za-z0-9._-]{1,120}$/.test(jobId)) throw new Error(reason);
+    if (status === 'blocked' || status === 'failed') throw new RepositoryRejected(jobId, reason);
+    if (!response.ok || record.ok === false || (response.status !== 202 && record.ok !== true)) {
+      throw new Error(reason);
+    }
+    if (status && !['queued', 'provisioning', 'running', 'waiting-for-user', 'validating', 'completed'].includes(status)) {
+      throw new Error('Unrecognized repository job state. Check the persisted job before sending again.');
+    }
+    return { jobId };
   }
 }

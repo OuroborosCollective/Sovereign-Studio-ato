@@ -378,6 +378,7 @@ export class SovereignProductionAdapter implements SovereignBackendAdapter {
 
   private async getDirectRepositoryJob(jobId: string): Promise<SovereignJob> {
     const snapshot = await this.client.getJob(jobId);
+    if (snapshot.jobId !== jobId) throw new Error('Repository job readback identity mismatch.');
     let anchors: SovereignWorkspaceEvidenceAnchor[] = [];
     let readbackError = '';
     try { anchors = await this.client.getEvidenceAnchors(jobId); } catch (error) { readbackError = error instanceof Error ? error.message : String(error); }
@@ -387,11 +388,11 @@ export class SovereignProductionAdapter implements SovereignBackendAdapter {
       status: snapshot.status.toUpperCase(),
       source: 'repository-single-sovereign-local',
       reason: snapshot.lastError,
-      nextAction: snapshot.prState === 'ready' ? 'create_draft_pr' : undefined,
+      nextAction: snapshot.status === 'validating' && snapshot.prState === 'ready' ? 'create_draft_pr' : undefined,
     };
     const phase = phaseFromJob(snapshot, run);
     let publication: DraftPR | undefined;
-    if (snapshot.prState === 'ready' || snapshot.prState === 'created') {
+    if (phase !== 'FAILED' && phase !== 'BLOCKED' && (snapshot.prState === 'ready' || snapshot.prState === 'created')) {
       try {
         const readback = await this.client.getPublicationReadback(jobId);
         publication = readback ? mapPersistedDraftPr(readback) : undefined;

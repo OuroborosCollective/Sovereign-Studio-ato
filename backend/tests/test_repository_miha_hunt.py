@@ -118,3 +118,46 @@ def test_miha_canonical_mirror_parity():
     a = (ROOT / "backend/agent_runtime/repository_miha_hunt.py").read_bytes()
     b = (ROOT / "scripts/sovereign-backend/agent_runtime/repository_miha_hunt.py").read_bytes()
     assert a == b
+
+
+@pytest.fixture
+def local_checkout(tmp_path):
+    job = SimpleNamespace(job_id="agent-real", workspace_id="agent-real", user_id="local",
+                          repo_url="https://github.com/example/sample", branch="main",
+                          mission="Review a checked out source file")
+    repo = tmp_path / job.workspace_id / "repo"
+    repo.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    (repo / "valid.py").write_text("value = 1\n")
+    (repo / "broken.py").write_text("value = )\n")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "-c", "user.email=local@example.invalid", "-c", "user.name=Local",
+                    "commit", "-qm", "base"], cwd=repo, check=True)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    return job, repo, head
+
+
+def test_registered_janitor_preserves_findings_and_revision(local_checkout, tmp_path):
+    job, repo, head = local_checkout
+    receipt = miha.run_repository_miha_code_hunt(job, workspace_root=tmp_path, expected_head_sha=head)
+    assert receipt["totalStaticCandidates"] == 1
+    assert receipt["nodes"][1]["ruleId"] == "PY-SYNTAX-ERROR"
+    assert receipt["nodes"][1]["contentSha256"] == hashlib.sha256((repo / "broken.py").read_bytes()).hexdigest()
+    assert receipt == miha.run_repository_miha_code_hunt(job, workspace_root=tmp_path, expected_head_sha=head)
+    with pytest.raises(miha.MihaCodeHuntError, match="REVISION_MISMATCH"):
+        miha.run_repository_miha_code_hunt(job, workspace_root=tmp_path, expected_head_sha="0" * 40)
+    (repo / "valid.py").write_text("value = 2\n")
+    with pytest.raises(miha.MihaCodeHuntError, match="NOT_CLEAN"):
+        miha.run_repository_miha_code_hunt(job, workspace_root=tmp_path, expected_head_sha=head)
+
+
+@pytest.mark.parametrize("filename,expected", [("valid.py", 0), ("broken.py", 1)])
+def test_registered_janitor_receives_exact_path_list(local_checkout, tmp_path, filename, expected):
+    job, repo, head = local_checkout
+    result = miha.run_agent_job_tool(job, "janitor", {"mode": "scan", "paths": [filename]}, tmp_path)
+    assert result.status == "done", result.blocker or result.error
+    assert result.metadata["scannedFiles"] == 1
+    assert isinstance(result.metadata["findings"], list)
+    assert isinstance(result.metadata["severityCounts"], dict)
+    assert result.metadata["severityCounts"].get("critical", 0) == expected
+    assert not result.changed_files

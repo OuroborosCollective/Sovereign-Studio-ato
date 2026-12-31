@@ -127,6 +127,7 @@ def create_sovereign_agent_job(
     provision_workspace: bool = True,
     clone_repo: bool = False,
     job_id: str | None = None,
+    submission_events: tuple[SovereignAgentEvent, ...] = (),
 ) -> SovereignAgentLifecycleResult:
     request = build_sovereign_agent_job_request(payload)
     resolved_job_id = job_id or generate_agent_job_id()
@@ -160,7 +161,7 @@ def create_sovereign_agent_job(
             job_id=resolved_job_id,
             request=_safe_blocked_request(request),
             status="blocked",
-            events=result.events,
+            events=result.events + submission_events,
             blocker=result.blocker,
         )
         return SovereignAgentLifecycleResult(
@@ -175,7 +176,7 @@ def create_sovereign_agent_job(
         job_id=resolved_job_id,
         request=request,
         status="queued",
-        events=(SovereignAgentEvent(stage="agent_job_created", level="success", message="Sovereign agent job created."),),
+        events=(SovereignAgentEvent(stage="agent_job_created", level="success", message="Sovereign agent job created."),) + submission_events,
     )
 
     if not provision_workspace:

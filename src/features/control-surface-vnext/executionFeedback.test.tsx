@@ -82,6 +82,31 @@ describe('execution feedback', () => {
     expect(screen.queryByText('SWARM · OPT-IN')).toBeNull();
   });
 
+  it('keeps the existing job locked on stalled progress and unavailable readback', () => {
+    const send = vi.fn();
+    const props = { messages: [], onSendMessage: send, onOpenToolchain: () => {},
+      onOpenSkills: () => {}, onOpenIntegrations: () => {}, onAbortJob: () => {} };
+    const job = {
+      id: 'agent-live', runId: 'repo-agent-live', phase: 'EXECUTING' as const,
+      createdAt: '2026-01-01T10:00:00Z', updatedAt: '2026-01-01T10:00:00Z',
+      lastHeartbeatAt: '2026-01-01T10:02:59Z', serverObservedAt: '2026-01-01T10:03:00Z',
+      workspaceState: { modifiedFiles: [], currentRevision: '', readbackState: 'live' as const },
+      logs: [],
+    };
+    const view = render(<ChatSurface {...props} jobPhase="EXECUTING" activeJob={job} />);
+    expect(screen.getByText('NO NEW PROGRESS')).toBeVisible();
+    expect(screen.getByTestId('mission__textarea')).toBeDisabled();
+    view.rerender(<ChatSurface {...props} jobPhase="EXECUTING" activeJob={{ ...job,
+      workspaceState: { ...job.workspaceState, readbackState: 'unavailable' } }} />);
+    expect(screen.getByTestId('mission__phase')).toHaveTextContent('READBACK UNAVAILABLE');
+    expect(screen.getByRole('button', { name: 'ABORT' })).toBeEnabled();
+    expect(screen.getByTestId('mission__textarea')).toBeDisabled();
+    expect(send).not.toHaveBeenCalled();
+    view.rerender(<ChatSurface {...props} jobPhase="BLOCKED" activeJob={{ ...job, phase: 'BLOCKED' }} />);
+    expect(screen.getByText('BLOCKED')).toBeVisible();
+    expect(screen.getByTestId('mission__textarea')).toBeEnabled();
+  });
+
   it('does not imply measured percentage progress from a running phase', () => {
     const { container } = render(<NeuralLoadMonitor phase="EXECUTING" />);
     expect(screen.getByText(/completion percentage is unavailable/i)).toBeVisible();

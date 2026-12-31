@@ -12,6 +12,7 @@ interface Props {
   onSendMessage?: (text: string) => void;
   jobPhase?: JobPhase;
   activeJob?: SovereignJob | null;
+  jobReadbackError?: string;
   onOpenToolchain?: () => void;
   onOpenSkills?: () => void;
   onOpenIntegrations?: () => void;
@@ -49,10 +50,16 @@ function MessageCard({ message }: { message: ChatMessage }) {
   );
 }
 
-export function ChatSurface({ messages, onSubmitOrder, onSendMessage, jobPhase = 'IDLE', activeJob, onOpenToolchain, onOpenSkills, onOpenIntegrations, onAbortJob, isAborting = false, abortError, onTypingStateChange, activeToolchainName, activeSkillsCount = 0, activeIntegrationsCount = 0, executionMode = 'free', onExecutionModeChange, controlReadback, controlReadbackError, isReadingControl, onRefreshControl }: Props) {
+export function ChatSurface({ messages, onSubmitOrder, onSendMessage, jobPhase = 'IDLE', activeJob, jobReadbackError, onOpenToolchain, onOpenSkills, onOpenIntegrations, onAbortJob, isAborting = false, abortError, onTypingStateChange, activeToolchainName, activeSkillsCount = 0, activeIntegrationsCount = 0, executionMode = 'free', onExecutionModeChange, controlReadback, controlReadbackError, isReadingControl, onRefreshControl }: Props) {
   const [text, setText] = useState('');
-  const readbackUnavailable = activeJob?.workspaceState.readbackState === 'unavailable';
-  const executing = ACTIVE_PHASES.includes(jobPhase) && !readbackUnavailable;
+  const readbackUnavailable = Boolean(jobReadbackError) || activeJob?.workspaceState.readbackState === 'unavailable';
+  const executing = ACTIVE_PHASES.includes(jobPhase);
+  const lastChange = activeJob?.lastEventAt || activeJob?.updatedAt || activeJob?.createdAt;
+  // Server timestamps stay on the server clock. Only interpolate elapsed UI time.
+  const observed = Date.parse(activeJob?.serverObservedAt || '');
+  const received = activeJob?.readbackReceivedMonotonicMs ?? performance.now();
+  const noProgress = executing && lastChange && Number.isFinite(observed)
+    && observed - Date.parse(lastChange) + Math.max(0, performance.now() - received) >= 120_000;
   const selectedMode = executing ? controlReadback?.jobExecutionMode ?? executionMode : executionMode;
   const free = controlReadback?.routing.modes.find(route => route.mode === 'free');
   const paid = controlReadback?.routing.modes.find(route => route.mode === 'paid');
@@ -84,8 +91,15 @@ export function ChatSurface({ messages, onSubmitOrder, onSendMessage, jobPhase =
     <section className="flex flex-col h-full min-h-0 bg-[var(--carbon-base)] border-r border-[rgba(255,30,56,0.18)] relative overflow-hidden" data-testid="vnext-command-surface">
       <div className="px-3 sm:px-4 py-2.5 border-b border-white/5 bg-[var(--carbon-deep)] flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2 min-w-0"><Terminal size={14} className="text-[var(--red-laser)] shrink-0" /><span className="font-mono text-[10px] sm:text-[11px] font-black tracking-widest text-white truncate">SOVEREIGN MISSION CONSOLE</span>{latestRun && <span className="hidden lg:inline font-mono text-[8.5px] text-[var(--text-dim)] truncate">RUN // {latestRun}</span>}</div>
-        <div className="flex items-center gap-2"><span className={`font-mono text-[9px] font-black ${phaseTone}`}>{readbackUnavailable ? 'READBACK UNAVAILABLE' : jobPhase}</span>{executing && onAbortJob && <button type="button" onClick={onAbortJob} disabled={isAborting} aria-busy={isAborting} title={isAborting ? "Abort request in progress..." : "Abort current mission"} className="min-h-12 min-w-12 px-2 rounded border border-[rgba(255,30,56,0.35)] bg-[rgba(255,30,56,0.08)] text-[var(--red-laser)] hover:bg-[var(--red-laser)] hover:text-white disabled:opacity-50 font-mono text-[9px] font-bold flex items-center gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red-laser)]">{isAborting ? <Loader2 size={10} className="animate-spin" /> : <Square size={10} />} {isAborting ? 'REQUESTING…' : 'ABORT'}</button>}</div>
+        <div className="flex items-center gap-2"><span data-testid="mission__phase" className={`font-mono text-[9px] font-black ${phaseTone}`}>{executing && readbackUnavailable ? 'READBACK UNAVAILABLE' : noProgress ? 'NO NEW PROGRESS' : jobPhase}</span>{executing && onAbortJob && <button type="button" onClick={onAbortJob} disabled={isAborting} aria-busy={isAborting} title={isAborting ? "Abort request in progress..." : "Abort current mission"} className="min-h-12 min-w-12 px-2 rounded border border-[rgba(255,30,56,0.35)] bg-[rgba(255,30,56,0.08)] text-[var(--red-laser)] hover:bg-[var(--red-laser)] hover:text-white disabled:opacity-50 font-mono text-[9px] font-bold flex items-center gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red-laser)]">{isAborting ? <Loader2 size={10} className="animate-spin" /> : <Square size={10} />} {isAborting ? 'REQUESTING…' : 'ABORT'}</button>}</div>
       </div>
+      {executing && (readbackUnavailable || noProgress) && (
+        <div role="status" className="shrink-0 px-3 py-2 text-[11px] text-amber-300 break-words">
+          {readbackUnavailable ? jobReadbackError || 'Workspace evidence unavailable.'
+            : 'No new progress recorded for at least 2 minutes.'}
+          {' '}Checking the existing job. No replacement was submitted.
+        </div>
+      )}
       {abortError && <div role="alert" className="shrink-0 px-3 py-2 text-[11px] text-[var(--red-alert)] break-words">Abort was not confirmed: {abortError}</div>}
 
       <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 space-y-3" data-testid="vnext-message-stream" role="log" aria-live="polite">
@@ -120,6 +134,7 @@ export function ChatSurface({ messages, onSubmitOrder, onSendMessage, jobPhase =
               <option value="paid" disabled={!fresh || paid?.available !== true}>Sovereign · Paid{paid?.model ? ` · ${paid.model}` : ''}</option>
             </select>
           </div>
+          <p className="mt-1 text-[9px] text-[var(--text-muted)]">Repository commands run inside the Sovereign workspace. No external executor is used. Model requests use the selected provider.</p>
           {paidAvailability && <p className="mt-1 text-[9px] text-[var(--text-muted)]">Paid availability: {paidAvailability}</p>}
           <div className="mt-2 text-[9px] text-[var(--text-main)]" data-testid="vnext-account-credits">
             {credit?.readbackState === 'live' && credit.creditStateVerified ? <>{credit.credits?.toLocaleString('en-US')} ACCOUNT CREDITS · {credit.providerFundedCredits?.toLocaleString('en-US')} PROVIDER-FUNDED</> : <>CREDITS UNAVAILABLE: {credit?.blocker || 'Awaiting authenticated ledger readback'}</>}

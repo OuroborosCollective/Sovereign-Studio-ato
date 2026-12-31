@@ -137,7 +137,7 @@ class TestTool(ToolBase):
             args = ["pytest", "-v"] if verbose else ["pytest"]
             args.extend(["--tb=short", "--color=no"])
         elif framework == "jest":
-            args = ["npx", "jest", "--passWithNoTests"] if verbose else ["npx", "jest"]
+            args = ["npx", "jest"]
         elif framework == "vitest":
             args = ["npx", "vitest", "run"]
             if verbose:
@@ -176,6 +176,8 @@ class TestTool(ToolBase):
             ("pytest",),
             ("pnpm", "test"),
             ("pnpm", "run", "test"),
+            ("pnpm", "run", "type-check"),
+            ("pnpm", "run", "test:all"),
             ("pnpm", "run", "test:unit"),
             ("pnpm", "run", "test:smoke"),
             ("pnpm", "run", "test:integration"),
@@ -183,6 +185,8 @@ class TestTool(ToolBase):
             ("pnpm", "exec", "vitest", "run"),
             ("npm", "test"),
             ("npm", "run", "test"),
+            ("npm", "run", "type-check"),
+            ("npm", "run", "test:all"),
             ("npm", "run", "test:unit"),
             ("npm", "run", "test:smoke"),
             ("npm", "run", "test:integration"),
@@ -229,6 +233,7 @@ class TestTool(ToolBase):
                 env={
                     "PATH": os.environ.get("PATH", ""),
                     "FORCE_COLOR": "0",
+                    "CI": "1",
                 },
             )
 
@@ -390,6 +395,7 @@ class TestTool(ToolBase):
                 env={
                     "PATH": os.environ.get("PATH", ""),
                     "FORCE_COLOR": "0",
+                    "CI": "1",
                 },
             )
 

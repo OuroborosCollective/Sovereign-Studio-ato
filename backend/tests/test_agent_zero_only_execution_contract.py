@@ -64,7 +64,15 @@ def test_local_submission_uses_one_persisted_free_single_agent_with_repository_t
     assert "run_free_single_agent(" in submit
     assert "repository_tool_factory=repository_toolset.tools_for_role" in submit
     assert "capability_tool_factory=None" in submit
-    assert 'requested_mode="free"' in submit
+    # The canonical permission receipt selects a single mode. No Paid fallback.
+    mode = section(runtime, "def read_repository_execution_mode(", "def _ensure_local_single_agent_run(")
+    assert 'receipt.normalized_parameters.get("execution_mode", "free")' in mode
+    assert 'mode not in {"free", "paid"}' in mode
+    assert "execution_mode = read_repository_execution_mode(conn, job=job)" in submit
+    assert "requested_mode=execution_mode" in submit
+    assert 'execution_mode="free", stage_billing=None' in agents
+    assert 'if execution_mode == "paid":' in submit
+    assert 'else:\n                    invocation = lambda: run_free_single_agent(' in submit
     assert "FREE_SINGLE_AGENT_PROFILE" in submit
     assert 'externalExecutor": False' in runtime
 
@@ -73,13 +81,16 @@ def test_local_submission_uses_one_persisted_free_single_agent_with_repository_t
         "def create_repository_single_agent_task(",
         "def _require_function_tool(",
     )
-    assert 'agent_id="free_single_agent"' in task
-    assert 'specialist_role="free_single_agent"' in task
+    assert 'execution_mode: str = "free"' in task
+    assert 'agent_id = f"{execution_mode}_single_agent"' in task
+    assert task.count("create_agent_task(") == 1
+    assert "agent_id=agent_id" in task
+    assert "specialist_role=agent_id" in task
     assert 'allowed_files=("isolated_code_server_workspace",)' in task
     assert "max_tool_calls=40" in task
     assert "commit=True" in task
 
-    assert "Run exactly one foreground agent" in agents
+    assert "complete one bounded task without spawning or delegating to another agent" in agents
     assert "The free profile requires a direct FreeLLM route." in agents
 
 

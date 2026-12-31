@@ -256,3 +256,70 @@ describe('vNext repository-bound Draft-PR mission contract', () => {
     expect(fetcher.mock.calls[1][0]).toBe('https://agent.example.test/api/user/agent/control-surface');
   });
 });
+
+describe('repository admission readback', () => {
+  const config: SovereignAgentConfig = {
+    enabled: true, deploymentMode: 'sovereign-agent-backend',
+    agentApiUrl: 'https://agent.example.test', ready: true, reason: 'ready',
+  };
+
+  it.each([409, 200])('does not present a persisted rejection as accepted (HTTP %s)', async status => {
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({
+      ok: false, jobId: 'agent-blocked', job: {
+        jobId: 'agent-blocked', status: 'blocked', blocker: 'MIHA_REPOSITORY_REVISION_MISMATCH',
+      },
+    }), { status }));
+    await expect(new SovereignProductionAdapter(fetcher, config).runSingleAgent('Review.'))
+      .rejects.toThrow(/agent-blocked.*MIHA_REPOSITORY_REVISION_MISMATCH/);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a response pointing to two different jobs', async () => {
+    const fetcher = async () => new Response(JSON.stringify({
+      jobId: 'agent-first', job: { jobId: 'agent-second' },
+    }), { status: 202 });
+    await expect(new SovereignProductionAdapter(fetcher, config).runSingleAgent('Review.'))
+      .rejects.toThrow(/identity/i);
+  });
+
+  it('does not turn a readback for another job into progress', async () => {
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({
+      job: { jobId: 'agent-other', status: 'running', events: [], changedFiles: [] },
+    })));
+    await expect(new SovereignProductionAdapter(fetcher, config).getJob('agent-requested'))
+      .rejects.toThrow(/identity/i);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports an ambiguous POST timeout to both callers without automatic replay', async () => {
+    const fetcher = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      expect(init?.signal).toBeDefined();
+      throw Object.assign(new Error('deadline'), { name: 'TimeoutError' });
+    });
+    const adapter = new SovereignProductionAdapter(fetcher, config);
+    const results = await Promise.allSettled([adapter.runSingleAgent('Review.'), adapter.runSingleAgent('Review.')]);
+    for (const result of results) {
+      expect(result.status).toBe('rejected');
+      if (result.status === 'rejected') expect(result.reason.message).toMatch(/state is unknown/);
+    }
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects unknown job states even with a persisted id', async () => {
+    const fetcher = async () => new Response(JSON.stringify({
+      ok: true, jobId: 'agent-odd', job: { status: 'unknown' },
+    }), { status: 202 });
+    await expect(new SovereignProductionAdapter(fetcher, config).runSingleAgent('Review.'))
+      .rejects.toThrow(/unrecognized/i);
+  });
+
+  it('keeps rapid duplicate submissions to a single POST', async () => {
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({ jobId: 'agent-once' }), { status: 202 }));
+    const adapter = new SovereignProductionAdapter(fetcher, config);
+    const first = adapter.runSingleAgent('Review.');
+    const second = adapter.runSingleAgent('Review.');
+    expect(await first).toEqual({ jobId: 'agent-once' });
+    expect(await second).toEqual({ jobId: 'agent-once' });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+});

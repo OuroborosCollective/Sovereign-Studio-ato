@@ -263,7 +263,9 @@ def _workspace_revision(workspace_path: str | None) -> str:
 
 
 def _tool_result_from_provider_neutral(execution: Any, tool_name: str) -> ToolResult:
-    result = dict(execution.result)
+    # The kernel freezes nested JSON arrays/maps for its evidence snapshot.
+    # Return independent JSON containers to callers, including Janitor findings.
+    result = execution.to_dict()["result"]
     status = str(result.get("status") or execution.status)
     return ToolResult(
         status="done" if status == "done" else "blocked" if status in {"blocked", "approval-required"} else "error",
